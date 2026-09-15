@@ -317,7 +317,8 @@ CoreBluetooth and Android can discover the device by scanning for the service UU
 | Battery     | `E3910006-4567-4321-ABCD-ABCDEF012345` | `[u8; 3]`  | 3 bytes | R      | see below                    | `[0, 0, 0]`    | Battery percentage + voltage (two_motor only)  |
 | ST List     | `E3910011-4567-4321-ABCD-ABCDEF012345` | `[u8; 16]` | 16 bytes | R/N    | zero-padded servo IDs        | all zeroes     | Discovered ST3215 servo IDs                    |
 | ST Cmd      | `E3910012-4567-4321-ABCD-ABCDEF012345` | `[u8; 6]`  | 6 bytes | W      | opcode frame (see below)     | all zeroes     | ST3215 command channel                         |
-| ST State    | `E3910013-4567-4321-ABCD-ABCDEF012345` | `[u8; 8]`  | 8 bytes | R      | state frame (see below)      | all zeroes     | Last ST3215 state read via ST Cmd opcode `0x05` |
+| ST State    | `E3910013-4567-4321-ABCD-ABCDEF012345` | `[u8; 9]`  | 9 bytes | R      | state frame (see below)      | error/torque `0xFF`, otherwise zero | Last ST3215 state read via ST Cmd opcode `0x05` |
+| ST Telemetry | `E3910014-4567-4321-ABCD-ABCDEF012345` | `[u8; 20]` | 20 bytes | R/N   | typed frames (see below)     | all zeroes     | Live servo positions, torque readback + multi-turn axis status |
 
 #### Motors Byte Layout
 
@@ -390,8 +391,22 @@ Write exactly 6 bytes to the ST Cmd characteristic.
 | `0x05` | `[0x05, id, 0, 0, 0, 0]`                        | Refresh ST State for one servo                   |
 | `0x06` | `[0x06, from, to, 0, 0, 0]`                     | Rescan IDs from `from` to `to`                   |
 | `0x07` | `[0x07, pos_lo, pos_hi, speed_lo, speed_hi, acc]` | Move all currently discovered servos             |
+| `0x08` | `[0x08, id, 0, 0, 0, 0]`                        | Calibrate current position as zero/home (EEPROM) |
+| `0x09` | `[0x09, id, speed_lo, speed_hi, acc, 0]`        | Wheel mode, signed speed -4095..=4095 (0 stops)  |
+| `0x0A` | `[0x0A, id, 0, 0, 0, 0]`                        | Switch back to position-control mode             |
+| `0x0B` | `[0x0B, id, 0, 0, 0, 0]`                        | Start multi-turn tracking at current position    |
+| `0x0C` | `[0x0C, id, decideg: i32le]`                    | Relative multi-turn jog, deci-degrees            |
+| `0x0D` | `[0x0D, id, which, 0, 0, 0]`                    | Mark travel endpoint (`which`: 0 = min, 1 = max) |
+| `0x0E` | `[0x0E, id, 0, 0, 0, 0]`                        | Set angle zero at current position               |
+| `0x0F` | `[0x0F, id, pct_x10: u16le, speed: u16le]`      | Go to 0..=1000 tenths-of-% of marked travel      |
+| `0x10` | `[0x10, id, decideg: i32le]`                    | Go to angle relative to zero mark, deci-degrees  |
+| `0x11` | `[0x11, id, 0, 0, 0, 0]`                        | Stop / abort a multi-turn move                   |
+| `0x12` | `[0x12, id, dir: i8, speed: u16le, 0]`          | Continuous jog until `0x11` or a travel limit    |
+| `0x13` | `[0x13, id, 0, 0, 0, 0]`                        | Push a multi-turn status frame on ST Telemetry   |
 
 For opcode `0x06`, `from = 0` defaults to `1` and `to = 0` defaults to `20`. The rescan updates ST List before the write handler returns.
+
+For multi-turn opcodes (`0x0B`-`0x13`), `speed = 0` uses the firmware default. Jog direction `dir >= 0` is clockwise (+), negative is counter-clockwise. Multi-turn marks and zero are RAM-only and reset on reboot.
 
 #### ST3215 State Frame
 
@@ -407,6 +422,44 @@ After writing `ST Cmd` opcode `0x05`, read ST State.
 | 5    | Load high      | u8   | `load >> 8`                            |
 | 6    | Voltage        | u8   | Servo-reported voltage                 |
 | 7    | Temperature    | u8   | Servo-reported temperature             |
+| 8    | Torque enabled | u8   | Register 40 readback: `0` off, `1` on, `0xFF` unknown |
+
+Older firmware returns only the first 8 bytes; clients must treat missing torque as unknown, not off. A failed torque read does not discard otherwise valid position/load telemetry.
+
+#### ST3215 Telemetry Frames
+
+Subscribe to ST Telemetry notifications. Each notification is a 20-byte typed frame; byte 0 selects the format.
+
+**Frame `0x01` — live positions.** Pushed automatically every ~150 ms while connected, containing only servos whose position changed by ≥ 4 ticks (every position is re-pushed every ~3 s as a resync).
+
+| Byte    | Field    | Notes                                |
+| ------- | -------- | ------------------------------------ |
+| 0       | `0x01`   | Frame type                           |
+| 1       | count    | Number of entries (≤ 5)              |
+| 2 + 3n  | id       | Servo ID                             |
+| 3 + 3n  | pos low  | `position & 0xFF`                    |
+| 4 + 3n  | pos high | `position >> 8`                      |
+
+**Frame `0x02` — multi-turn axis status.** Pushed in response to ST Cmd opcode `0x13`.
+
+| Byte  | Field         | Type  | Notes                                          |
+| ----- | ------------- | ----- | ---------------------------------------------- |
+| 0     | `0x02`        | u8    | Frame type                                     |
+| 1     | ID            | u8    | Servo ID                                       |
+| 2     | Flags         | u8    | bit0 tracked, bit1 has min, bit2 has max, bit3 has zero, bit4 moving, bit7 error |
+| 3-6   | Cumulative    | i32le | Multi-turn tick count (4096/rev)               |
+| 7-10  | Angle         | i32le | Deci-degrees from zero mark (0 if no zero)     |
+| 11-12 | Percent       | i16le | Tenths of a percent between marks (0 if unmarked) |
+| 13-16 | Total travel  | i32le | Deci-degrees from tracking baseline            |
+| 17-19 | Reserved      | —     | Zero                                           |
+
+**Frame `0x03` — servo state / torque readback.** The firmware polls actual torque along with live positions (~150 ms plus bus time). It pushes this frame on first read, torque/error changes, and every ~3 s for resync. Changes from any command source are reflected; sending a torque command alone does not confirm its state.
+
+| Byte  | Field         | Notes                                          |
+| ----- | ------------- | ---------------------------------------------- |
+| 0     | `0x03`        | Frame type                                     |
+| 1-9   | Servo state   | The 9-byte ST3215 State Frame above             |
+| 10-19 | Reserved      | Zero                                           |
 
 ### Write Behavior
 
@@ -432,6 +485,7 @@ let batteryUUID    = CBUUID(string: "E3910006-4567-4321-ABCD-ABCDEF012345")
 let stListUUID     = CBUUID(string: "E3910011-4567-4321-ABCD-ABCDEF012345")
 let stCmdUUID      = CBUUID(string: "E3910012-4567-4321-ABCD-ABCDEF012345")
 let stStateUUID    = CBUUID(string: "E3910013-4567-4321-ABCD-ABCDEF012345")
+let stTelemetryUUID = CBUUID(string: "E3910014-4567-4321-ABCD-ABCDEF012345")
 
 func setMotors(_ char: CBCharacteristic, peripheral: CBPeripheral, a: Int8, b: Int8, c: Int8 = 0, d: Int8 = 0) {
     let data = Data([UInt8(bitPattern: a), UInt8(bitPattern: b), UInt8(bitPattern: c), UInt8(bitPattern: d)])

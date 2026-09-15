@@ -45,6 +45,7 @@ use esp32_http_servo::st3215::{
 };
 
 use esp32_http_servo::http_server::WEB_TASK_POOL_SIZE;
+use esp32_http_servo::multiturn::motion_task;
 use esp32_http_servo::serial_cmd::serial_input_task;
 use esp32_http_servo::wifi::{
     net_task, request_ble_mode, request_wifi_mode, wifi_config_task, wifi_connection_task,
@@ -108,6 +109,9 @@ async fn main(spawner: Spawner) -> ! {
     SHARED_LIST.init(shared_list).ok();
 
     println!("ST3215 bus initialized on UART1 (RX=GPIO18, TX=GPIO19 @ 1Mbps)");
+
+    spawner.spawn(motion_task()).ok();
+    println!("Multi-turn motion task spawned");
 
     // -- LEDC / motors --------------------------------------------------
     let ledc = mk_static!(Ledc<'static>, Ledc::new(peripherals.LEDC));
@@ -595,6 +599,24 @@ async fn command_loop<M: MotorControl>(
                         match g.ping(id).await {
                             Ok(()) => println!("ST3215[{}] ping OK", id),
                             Err(e) => println!("ST3215[{}] ping error: {:?}", id, e),
+                        }
+                    }
+                }
+                Command::St3215State { id } => {
+                    if let Some(bus) = SHARED_BUS.try_get() {
+                        let mut g = bus.lock().await;
+                        match g.read_state(id).await {
+                            Ok(s) => println!(
+                                "ST3215[{}] pos={} speed={} load={} voltage={}.{}V temp={}C",
+                                id,
+                                s.pos,
+                                s.speed,
+                                s.load,
+                                s.voltage / 10,
+                                s.voltage % 10,
+                                s.temp
+                            ),
+                            Err(e) => println!("ST3215[{}] state error: {:?}", id, e),
                         }
                     }
                 }

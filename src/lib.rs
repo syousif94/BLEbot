@@ -1,5 +1,7 @@
 #![no_std]
 #![feature(impl_trait_in_assoc_type)]
+// picoserve's nested server futures sit just past the default query-depth
+// limit of 128, independent of route count.
 #![recursion_limit = "256"]
 
 extern crate alloc;
@@ -16,6 +18,7 @@ pub mod brushless;
 pub mod commands;
 pub mod display;
 pub mod http_server;
+pub mod multiturn;
 pub mod serial_cmd;
 pub mod st3215;
 pub mod wifi;

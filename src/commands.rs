@@ -101,6 +101,8 @@ pub enum Command {
     St3215SetId { current: u8, new: u8 },
     /// Ping a single servo and log the result.
     St3215Ping { id: u8 },
+    /// Read and log a servo's full state (pos/speed/load/voltage/temp).
+    St3215State { id: u8 },
     /// Re-scan the bus and refresh the shared servo list.
     St3215Rescan { from: u8, to: u8 },
 }

@@ -1,6 +1,7 @@
 use crate::commands::{
     BATTERY_MV, BATTERY_PCT, Command, MOTOR_COUNT, MotorId, request_battery_sample, send_command,
 };
+use crate::multiturn::{self, AxisError, AxisStatus, Mark, MotionCmd};
 use crate::st3215::{MAX_SERVOS, SHARED_BUS, SHARED_LIST};
 use crate::wifi_config::{RADIO_MODE_REQUEST, RadioMode};
 use alloc::string::String;
@@ -10,9 +11,9 @@ use embassy_time::Duration;
 use esp_println::println;
 use heapless::Vec as HVec;
 use picoserve::io::{Read, Write};
-use picoserve::request::Request;
+use picoserve::request::{Path, Request};
 use picoserve::response::{Content, File, IntoResponse, NoContent, ResponseWriter, StatusCode};
-use picoserve::routing::{self, RequestHandlerService, parse_path_segment};
+use picoserve::routing::{self, PathRouterService, RequestHandlerService};
 use picoserve::{AppBuilder, AppRouter, ResponseSent, Router};
 
 pub const WEB_TASK_POOL_SIZE: usize = 3;
@@ -42,72 +43,12 @@ impl AppBuilder for Application {
             .route("/config", routing::get(config_response))
             .route("/radio/ble", routing::get(radio_ble_response))
             .route("/motors", routing::get_service(MotorsService))
-            .route(
-                ("/motor", parse_path_segment::<char>()),
-                routing::get_service(MotorQueryService),
-            )
-            .route(
-                (
-                    "/motor",
-                    parse_path_segment::<char>(),
-                    parse_path_segment::<i8>(),
-                ),
-                motor_power_handler(),
-            )
-            .route("/servo", routing::get_service(ServoQueryService))
-            .route(
-                ("/servo", parse_path_segment::<u8>()),
-                servo_angle_handler(),
-            )
-            .route("/st/list", routing::get(st_list_response))
-            .route("/st/scan", routing::get_service(StScanService))
-            .route("/st/all", routing::get_service(StAllService))
-            .route("/st/state", routing::get(st_state_response))
-            .route(
-                (
-                    "/st",
-                    parse_path_segment::<u8>(),
-                    "/pos",
-                    parse_path_segment::<u16>(),
-                ),
-                routing::get_service(StMoveService),
-            )
-            .route(
-                (
-                    "/st",
-                    parse_path_segment::<u8>(),
-                    "/torque",
-                    parse_path_segment::<u8>(),
-                ),
-                st_torque_handler(),
-            )
-            .route(("/st", parse_path_segment::<u8>(), "/zero"), st_zero_handler())
-            .route(
-                (
-                    "/st",
-                    parse_path_segment::<u8>(),
-                    "/wheel",
-                    parse_path_segment::<i16>(),
-                ),
-                routing::get_service(StWheelService),
-            )
-            .route(
-                ("/st", parse_path_segment::<u8>(), "/mode", "/servo"),
-                st_servo_mode_handler(),
-            )
-            .route(
-                ("/st", parse_path_segment::<u8>(), "/ping"),
-                st_ping_handler(),
-            )
-            .route(
-                (
-                    "/st",
-                    parse_path_segment::<u8>(),
-                    "/id",
-                    parse_path_segment::<u8>(),
-                ),
-                st_set_id_handler(),
-            )
+            .nest_service("/motor", MotorService)
+            .nest_service("/servo", ServoService)
+            // The whole /st subtree goes through one flat dispatcher; a route
+            // per op nests the router type deep enough to overflow rustc's
+            // recursion/query-depth limits.
+            .nest_service("/st", StService)
     }
 }
 
@@ -301,11 +242,45 @@ async fn radio_ble_response() -> impl IntoResponse {
     json_ok(r#"{"ok":true,"mode":"ble","rebooting":true}"#)
 }
 
-fn servo_angle_handler() -> impl routing::MethodHandler<(), (u8,)> {
-    routing::get(async |angle: u8| {
-        println!("HTTP GET /servo/{}", angle);
-        set_servo_angle(angle)
-    })
+struct ServoService;
+
+impl PathRouterService<(), ()> for ServoService {
+    async fn call_path_router_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _path_parameters: (),
+        path: Path<'_>,
+        request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        println!("HTTP {} /servo{}", request.parts.method(), path.encoded());
+        let query = request.parts.query();
+        let response = if request.parts.method() != "GET" {
+            json_error(StatusCode::METHOD_NOT_ALLOWED, "GET only")
+        } else {
+            match path.split_first_segment() {
+                None => match query_u8(query, "angle") {
+                    Some(angle) => set_servo_angle(angle),
+                    None => json_error(
+                        StatusCode::BAD_REQUEST,
+                        "Missing or invalid angle parameter. Use /servo/90 or /servo?angle=90",
+                    ),
+                },
+                Some((seg, rest)) if rest.split_first_segment().is_none() => {
+                    match seg.0.parse::<u8>() {
+                        Ok(angle) => set_servo_angle(angle),
+                        Err(_) => {
+                            json_error(StatusCode::BAD_REQUEST, "Angle must be between 0 and 180")
+                        }
+                    }
+                }
+                Some(_) => json_error(StatusCode::NOT_FOUND, "unknown /servo path"),
+            }
+        };
+        response
+            .write_to(request.body_connection.finalize().await?, response_writer)
+            .await
+    }
 }
 
 fn set_servo_angle(angle: u8) -> JsonResponse {
@@ -327,23 +302,23 @@ fn set_servo_angle(angle: u8) -> JsonResponse {
     }
 }
 
-struct ServoQueryService;
+struct MotorService;
 
-impl RequestHandlerService for ServoQueryService {
-    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+impl PathRouterService<(), ()> for MotorService {
+    async fn call_path_router_service<R: Read, W: ResponseWriter<Error = R::Error>>(
         &self,
         _state: &(),
         _path_parameters: (),
+        path: Path<'_>,
         request: Request<'_, R>,
         response_writer: W,
     ) -> Result<ResponseSent, W::Error> {
-        println!("HTTP GET /servo");
-        let response = match query_u8(request.parts.query(), "angle") {
-            Some(angle) => set_servo_angle(angle),
-            None => json_error(
-                StatusCode::BAD_REQUEST,
-                "Missing or invalid angle parameter. Use /servo/90 or /servo?angle=90",
-            ),
+        println!("HTTP {} /motor{}", request.parts.method(), path.encoded());
+        let query = request.parts.query();
+        let response = if request.parts.method() != "GET" {
+            json_error(StatusCode::METHOD_NOT_ALLOWED, "GET only")
+        } else {
+            motor_route(path, query)
         };
         response
             .write_to(request.body_connection.finalize().await?, response_writer)
@@ -351,11 +326,33 @@ impl RequestHandlerService for ServoQueryService {
     }
 }
 
-fn motor_power_handler() -> impl routing::MethodHandler<(), (char, i8)> {
-    routing::get(async |(motor_id, power): (char, i8)| {
-        println!("HTTP GET /motor/{}/{}", motor_id, power);
-        set_motor_power(motor_id, power)
-    })
+/// Dispatch `/motor/{id}[/{power}]`, power alternatively via `?power=`.
+fn motor_route(path: Path<'_>, query: Query<'_>) -> JsonResponse {
+    let Some((seg, rest)) = path.split_first_segment() else {
+        return json_error(StatusCode::BAD_REQUEST, "Missing motor id");
+    };
+    let Ok(motor_id) = seg.0.parse::<char>() else {
+        return json_error(StatusCode::NOT_FOUND, "Unknown motor id");
+    };
+    match rest.split_first_segment() {
+        None => match query_value(query, "power").and_then(|value| value.parse::<i8>().ok()) {
+            Some(power) => set_motor_power(motor_id, power),
+            None => json_error(
+                StatusCode::BAD_REQUEST,
+                "Missing or invalid power parameter. Use /motor/a/50 or /motor/a?power=50",
+            ),
+        },
+        Some((p, trailing)) if trailing.split_first_segment().is_none() => {
+            match p.0.parse::<i8>() {
+                Ok(power) => set_motor_power(motor_id, power),
+                Err(_) => json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Power must be between -100 and 100",
+                ),
+            }
+        }
+        Some(_) => json_error(StatusCode::NOT_FOUND, "unknown /motor path"),
+    }
 }
 
 fn set_motor_power(motor_id: char, power: i8) -> JsonResponse {
@@ -379,32 +376,6 @@ fn set_motor_power(motor_id: char, power: i8) -> JsonResponse {
         motor_id,
         power
     ))
-}
-
-struct MotorQueryService;
-
-impl RequestHandlerService<(), (char,)> for MotorQueryService {
-    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
-        &self,
-        _state: &(),
-        (motor_id,): (char,),
-        request: Request<'_, R>,
-        response_writer: W,
-    ) -> Result<ResponseSent, W::Error> {
-        println!("HTTP GET /motor/{}", motor_id);
-        let response = match query_value(request.parts.query(), "power")
-            .and_then(|value| value.parse::<i8>().ok())
-        {
-            Some(power) => set_motor_power(motor_id, power),
-            None => json_error(
-                StatusCode::BAD_REQUEST,
-                "Missing or invalid power parameter. Use /motor/a/50 or /motor/a?power=50",
-            ),
-        };
-        response
-            .write_to(request.body_connection.finalize().await?, response_writer)
-            .await
-    }
 }
 
 struct MotorsService;
@@ -452,7 +423,7 @@ impl RequestHandlerService for MotorsService {
     }
 }
 
-async fn st_list_response() -> impl IntoResponse {
+async fn st_list_response() -> JsonResponse {
     println!("HTTP GET /st/list");
     let Some(list) = SHARED_LIST.try_get() else {
         return json_response(
@@ -464,7 +435,7 @@ async fn st_list_response() -> impl IntoResponse {
     json_ok(st_list_body(list_guard.iter().copied()))
 }
 
-async fn st_scan_response(query: Query<'_>) -> impl IntoResponse {
+async fn st_scan_response(query: Query<'_>) -> JsonResponse {
     let from = query_u8(query, "from").unwrap_or(1);
     let to = query_u8(query, "to").unwrap_or(20);
     if from == 0 || to == 0 || from > to || to > 253 {
@@ -493,43 +464,7 @@ async fn st_scan_response(query: Query<'_>) -> impl IntoResponse {
     json_ok(st_list_body(list_guard.iter().copied()))
 }
 
-struct StScanService;
-
-impl RequestHandlerService for StScanService {
-    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
-        &self,
-        _state: &(),
-        _path_parameters: (),
-        request: Request<'_, R>,
-        response_writer: W,
-    ) -> Result<ResponseSent, W::Error> {
-        println!("HTTP GET /st/scan");
-        st_scan_response(request.parts.query())
-            .await
-            .write_to(request.body_connection.finalize().await?, response_writer)
-            .await
-    }
-}
-
-struct StMoveService;
-
-impl RequestHandlerService<(), (u8, u16)> for StMoveService {
-    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
-        &self,
-        _state: &(),
-        (id, pos): (u8, u16),
-        request: Request<'_, R>,
-        response_writer: W,
-    ) -> Result<ResponseSent, W::Error> {
-        println!("HTTP GET /st/{}/pos/{}", id, pos);
-        st_move_response(id, pos, request.parts.query())
-            .await
-            .write_to(request.body_connection.finalize().await?, response_writer)
-            .await
-    }
-}
-
-async fn st_move_response(id: u8, pos: u16, query: Query<'_>) -> impl IntoResponse {
+async fn st_move_response(id: u8, pos: u16, query: Query<'_>) -> JsonResponse {
     if !validate_st_id(id) || pos > 4095 {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -561,17 +496,6 @@ async fn st_move_response(id: u8, pos: u16, query: Query<'_>) -> impl IntoRespon
     }
 }
 
-fn st_torque_handler() -> impl routing::MethodHandler<(), (u8, u8)> {
-    routing::get(async |(id, enable): (u8, u8)| {
-        println!("HTTP GET /st/{}/torque/{}", id, enable);
-        match enable {
-            0 => st_torque_response(id, false).await,
-            1 => st_torque_response(id, true).await,
-            _ => json_error(StatusCode::BAD_REQUEST, "Torque value must be 0 or 1"),
-        }
-    })
-}
-
 async fn st_torque_response(id: u8, enable: bool) -> JsonResponse {
     if !validate_st_id(id) {
         return json_error(StatusCode::BAD_REQUEST, "Servo ID must be 1-253");
@@ -597,13 +521,6 @@ async fn st_torque_response(id: u8, enable: bool) -> JsonResponse {
     }
 }
 
-fn st_zero_handler() -> impl routing::MethodHandler<(), (u8,)> {
-    routing::get(async |id: u8| {
-        println!("HTTP GET /st/{}/zero", id);
-        st_zero_response(id).await
-    })
-}
-
 async fn st_zero_response(id: u8) -> JsonResponse {
     if !validate_st_id(id) {
         return json_error(StatusCode::BAD_REQUEST, "Servo ID must be 1-253");
@@ -622,24 +539,6 @@ async fn st_zero_response(id: u8) -> JsonResponse {
             StatusCode::BAD_GATEWAY,
             alloc::format!(r#"{{"ok":false,"id":{},"error":"{:?}"}}"#, id, e),
         ),
-    }
-}
-
-struct StWheelService;
-
-impl RequestHandlerService<(), (u8, i16)> for StWheelService {
-    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
-        &self,
-        _state: &(),
-        (id, speed): (u8, i16),
-        request: Request<'_, R>,
-        response_writer: W,
-    ) -> Result<ResponseSent, W::Error> {
-        println!("HTTP GET /st/{}/wheel/{}", id, speed);
-        st_wheel_response(id, speed, request.parts.query())
-            .await
-            .write_to(request.body_connection.finalize().await?, response_writer)
-            .await
     }
 }
 
@@ -673,13 +572,6 @@ async fn st_wheel_response(id: u8, speed: i16, query: Query<'_>) -> JsonResponse
     }
 }
 
-fn st_servo_mode_handler() -> impl routing::MethodHandler<(), (u8,)> {
-    routing::get(async |id: u8| {
-        println!("HTTP GET /st/{}/mode/servo", id);
-        st_servo_mode_response(id).await
-    })
-}
-
 async fn st_servo_mode_response(id: u8) -> JsonResponse {
     if !validate_st_id(id) {
         return json_error(StatusCode::BAD_REQUEST, "Servo ID must be 1-253");
@@ -701,14 +593,7 @@ async fn st_servo_mode_response(id: u8) -> JsonResponse {
     }
 }
 
-fn st_ping_handler() -> impl routing::MethodHandler<(), (u8,)> {
-    routing::get(async |id: u8| {
-        println!("HTTP GET /st/{}/ping", id);
-        st_ping_response(id).await
-    })
-}
-
-async fn st_ping_response(id: u8) -> impl IntoResponse {
+async fn st_ping_response(id: u8) -> JsonResponse {
     if !validate_st_id(id) {
         return json_error(StatusCode::BAD_REQUEST, "Servo ID must be 1-253");
     }
@@ -727,14 +612,7 @@ async fn st_ping_response(id: u8) -> impl IntoResponse {
     json_ok(body)
 }
 
-fn st_set_id_handler() -> impl routing::MethodHandler<(), (u8, u8)> {
-    routing::get(async |(current, new): (u8, u8)| {
-        println!("HTTP GET /st/{}/id/{}", current, new);
-        st_set_id_response(current, new).await
-    })
-}
-
-async fn st_set_id_response(current: u8, new: u8) -> impl IntoResponse {
+async fn st_set_id_response(current: u8, new: u8) -> JsonResponse {
     if !validate_st_id(current) || !validate_st_id(new) {
         return json_error(StatusCode::BAD_REQUEST, "Servo IDs must be 1-253");
     }
@@ -769,25 +647,7 @@ async fn st_set_id_response(current: u8, new: u8) -> impl IntoResponse {
     }
 }
 
-struct StAllService;
-
-impl RequestHandlerService for StAllService {
-    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
-        &self,
-        _state: &(),
-        _path_parameters: (),
-        request: Request<'_, R>,
-        response_writer: W,
-    ) -> Result<ResponseSent, W::Error> {
-        println!("HTTP GET /st/all");
-        st_all_response(request.parts.query())
-            .await
-            .write_to(request.body_connection.finalize().await?, response_writer)
-            .await
-    }
-}
-
-async fn st_all_response(query: Query<'_>) -> impl IntoResponse {
+async fn st_all_response(query: Query<'_>) -> JsonResponse {
     let speed = query_u16(query, "speed").unwrap_or(2000).min(4095);
     let acc = query_u8(query, "acc").unwrap_or(50);
     let mut moves: HVec<(u8, u16, u16, u8), MAX_SERVOS> = HVec::new();
@@ -835,9 +695,8 @@ async fn st_all_response(query: Query<'_>) -> impl IntoResponse {
     }
 }
 
-async fn st_state_response() -> impl IntoResponse {
-    println!("HTTP GET /st/state");
-    let Some(bus) = SHARED_BUS.try_get() else {
+async fn st_state_response() -> JsonResponse {
+    println!("HTTP GET /st/state");    let Some(bus) = SHARED_BUS.try_get() else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "ST3215 bus not initialized",
@@ -881,6 +740,229 @@ async fn st_state_response() -> impl IntoResponse {
     }
     let _ = body.push_str("]}");
     json_ok(body)
+}
+
+// -- Multi-turn axis endpoints ----------------------------------------------
+
+fn round_f32(v: f32) -> i32 {
+    if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 }
+}
+
+fn mt_status_json(st: &AxisStatus) -> String {
+    let mut body = String::new();
+    let _ = write!(
+        body,
+        r#"{{"ok":true,"id":{},"cumulative":{},"total_deg":{:.1}"#,
+        st.id,
+        st.cumulative,
+        st.total_decideg as f32 / 10.0
+    );
+    match st.angle_decideg {
+        Some(d) => {
+            let _ = write!(body, r#","angle_deg":{:.1}"#, d as f32 / 10.0);
+        }
+        None => body.push_str(r#","angle_deg":null"#),
+    }
+    match st.pct_x10 {
+        Some(p) => {
+            let _ = write!(body, r#","pct":{:.1}"#, p as f32 / 10.0);
+        }
+        None => body.push_str(r#","pct":null"#),
+    }
+    for (name, v) in [("min", st.min), ("max", st.max), ("zero", st.zero)] {
+        match v {
+            Some(v) => {
+                let _ = write!(body, r#","{}":{}"#, name, v);
+            }
+            None => {
+                let _ = write!(body, r#","{}":null"#, name);
+            }
+        }
+    }
+    let _ = write!(body, r#","moving":{}}}"#, st.moving);
+    body
+}
+
+fn mt_error_response(id: u8, e: AxisError) -> JsonResponse {
+    let (status, msg) = match e {
+        AxisError::NoSlot => (StatusCode::BAD_REQUEST, "no free tracking slots"),
+        AxisError::NotTracked => (StatusCode::BAD_REQUEST, "axis not tracked; call /track first"),
+        AxisError::NoMarks => (StatusCode::BAD_REQUEST, "mark min and max first"),
+        AxisError::NoZero => (StatusCode::BAD_REQUEST, "set a zero mark first (/setzero)"),
+        AxisError::BusUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ST3215 bus not initialized",
+        ),
+        AxisError::Bus(_) => (StatusCode::BAD_GATEWAY, "bus error"),
+    };
+    json_response(
+        status,
+        alloc::format!(r#"{{"ok":false,"id":{},"error":"{}"}}"#, id, msg),
+    )
+}
+
+fn mt_result_response(id: u8, result: Result<AxisStatus, AxisError>) -> JsonResponse {
+    match result {
+        Ok(st) => json_ok(mt_status_json(&st)),
+        Err(e) => mt_error_response(id, e),
+    }
+}
+
+fn mt_queue_response(id: u8, cmd: MotionCmd, action: &str) -> JsonResponse {
+    if !validate_st_id(id) {
+        return json_error(StatusCode::BAD_REQUEST, "Servo ID must be 1-253");
+    }
+    if multiturn::request_motion(cmd) {
+        json_ok(alloc::format!(
+            r#"{{"ok":true,"id":{},"queued":"{}"}}"#,
+            id,
+            action
+        ))
+    } else {
+        json_error(StatusCode::SERVICE_UNAVAILABLE, "motion queue full")
+    }
+}
+
+fn mt_speed(query: Query<'_>) -> u16 {
+    query_u16(query, "speed").unwrap_or(0)
+}
+
+// -- /st subtree flat dispatcher ---------------------------------------------
+
+struct StService;
+
+impl PathRouterService<(), ()> for StService {
+    async fn call_path_router_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _path_parameters: (),
+        path: Path<'_>,
+        request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        println!("HTTP {} /st{}", request.parts.method(), path.encoded());
+        let response = if request.parts.method() != "GET" {
+            json_error(StatusCode::METHOD_NOT_ALLOWED, "GET only")
+        } else {
+            st_route(path, request.parts.query()).await
+        };
+        response
+            .write_to(request.body_connection.finalize().await?, response_writer)
+            .await
+    }
+}
+
+/// Dispatch `/st/...` from path segments instead of typed routes.
+async fn st_route(path: Path<'_>, query: Query<'_>) -> JsonResponse {
+    let Some((first, rest)) = path.split_first_segment() else {
+        return json_error(StatusCode::NOT_FOUND, "missing /st operation");
+    };
+    let no_trailing = rest.split_first_segment().is_none();
+    match first.0 {
+        "list" if no_trailing => st_list_response().await,
+        "scan" if no_trailing => st_scan_response(query).await,
+        "all" if no_trailing => st_all_response(query).await,
+        "state" if no_trailing => st_state_response().await,
+        seg => match seg.parse::<u8>() {
+            Ok(id) if validate_st_id(id) => st_id_route(id, rest, query).await,
+            _ => json_error(StatusCode::NOT_FOUND, "unknown /st operation"),
+        },
+    }
+}
+
+/// Dispatch `/st/{id}/{op}[/{arg}]`.
+async fn st_id_route(id: u8, path: Path<'_>, query: Query<'_>) -> JsonResponse {
+    let Some((op, rest)) = path.split_first_segment() else {
+        return json_error(StatusCode::NOT_FOUND, "missing /st operation");
+    };
+    let op = op.0;
+    let (arg, trailing) = match rest.split_first_segment() {
+        Some((a, t)) => (Some(a.0), t),
+        None => (None, rest),
+    };
+    if trailing.split_first_segment().is_some() {
+        return json_error(StatusCode::NOT_FOUND, "unknown /st path");
+    }
+
+    match (op, arg) {
+        ("pos", Some(a)) => match a.parse::<u16>() {
+            Ok(pos) => st_move_response(id, pos, query).await,
+            Err(_) => json_error(StatusCode::BAD_REQUEST, "Position must be 0-4095"),
+        },
+        ("torque", Some("0")) => st_torque_response(id, false).await,
+        ("torque", Some("1")) => st_torque_response(id, true).await,
+        ("torque", Some(_)) => json_error(StatusCode::BAD_REQUEST, "Torque value must be 0 or 1"),
+        ("zero", None) => st_zero_response(id).await,
+        ("wheel", Some(a)) => match a.parse::<i16>() {
+            Ok(speed) => st_wheel_response(id, speed, query).await,
+            Err(_) => json_error(StatusCode::BAD_REQUEST, "Wheel speed must be -4095..=4095"),
+        },
+        ("mode", Some("servo")) => st_servo_mode_response(id).await,
+        ("ping", None) => st_ping_response(id).await,
+        ("id", Some(a)) => match a.parse::<u8>() {
+            Ok(new) => st_set_id_response(id, new).await,
+            Err(_) => json_error(StatusCode::BAD_REQUEST, "New ID must be 1-253"),
+        },
+        ("track", None) => mt_result_response(id, multiturn::axis_track(id).await),
+        ("mark", Some("min")) => mt_result_response(id, multiturn::axis_mark(id, Mark::Min).await),
+        ("mark", Some("max")) => mt_result_response(id, multiturn::axis_mark(id, Mark::Max).await),
+        ("setzero", None) => mt_result_response(id, multiturn::axis_set_zero(id).await),
+        ("mstat", None) => mt_result_response(id, multiturn::axis_status(id, true).await),
+        ("mstop", None) => mt_queue_response(id, MotionCmd::Stop { id }, "stop"),
+        ("jog", Some("cw")) => {
+            let speed = mt_speed(query);
+            mt_queue_response(id, MotionCmd::JogRun { id, dir: 1, speed }, "jog_run")
+        }
+        ("jog", Some("ccw")) => {
+            let speed = mt_speed(query);
+            mt_queue_response(id, MotionCmd::JogRun { id, dir: -1, speed }, "jog_run")
+        }
+        ("jog", Some(a)) => match a.parse::<f32>() {
+            Ok(deg) => {
+                let speed = mt_speed(query);
+                let ticks = round_f32(deg * multiturn::TICKS_PER_REV as f32 / 360.0);
+                mt_queue_response(id, MotionCmd::Jog { id, ticks, speed }, "jog")
+            }
+            Err(_) => json_error(StatusCode::BAD_REQUEST, "Jog must be degrees, cw, or ccw"),
+        },
+        ("goto", Some(a)) => match a.parse::<f32>() {
+            Ok(pct) if (0.0..=100.0).contains(&pct) => {
+                // Early feedback: goto needs both marks.
+                match multiturn::axis_status(id, false).await {
+                    Ok(st) if st.min.is_none() || st.max.is_none() => {
+                        mt_error_response(id, AxisError::NoMarks)
+                    }
+                    Err(e) => mt_error_response(id, e),
+                    Ok(_) => {
+                        let speed = mt_speed(query);
+                        let pct_x10 = round_f32(pct * 10.0) as u16;
+                        mt_queue_response(id, MotionCmd::GotoPct { id, pct_x10, speed }, "goto_pct")
+                    }
+                }
+            }
+            _ => json_error(StatusCode::BAD_REQUEST, "Percent must be 0..=100"),
+        },
+        ("angle", Some(a)) => match a.parse::<f32>() {
+            Ok(deg) => {
+                // Early feedback: angle needs a zero mark.
+                match multiturn::axis_status(id, false).await {
+                    Ok(st) if st.zero.is_none() => mt_error_response(id, AxisError::NoZero),
+                    Err(e) => mt_error_response(id, e),
+                    Ok(_) => {
+                        let speed = mt_speed(query);
+                        let decideg = round_f32(deg * 10.0);
+                        mt_queue_response(
+                            id,
+                            MotionCmd::GotoAngle { id, decideg, speed },
+                            "goto_angle",
+                        )
+                    }
+                }
+            }
+            Err(_) => json_error(StatusCode::BAD_REQUEST, "Angle must be a number in degrees"),
+        },
+        _ => json_error(StatusCode::NOT_FOUND, "unknown /st operation"),
+    }
 }
 
 #[embassy_executor::task(pool_size = WEB_TASK_POOL_SIZE)]

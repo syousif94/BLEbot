@@ -28,10 +28,16 @@ const INST_SYNC_WRITE: u8 = 0x83;
 
 // SRAM / EEPROM register addresses (ST series)
 const REG_ID: u8 = 5;
+const REG_MODE: u8 = 33; // 0 = position servo, 1 = closed-loop wheel
 const REG_LOCK: u8 = 55;
 const REG_TORQUE_ENABLE: u8 = 40;
 const REG_ACC: u8 = 41; // 41..=47 covers acc, goal_pos, goal_time, goal_speed
+const REG_GOAL_SPEED: u8 = 46; // 46..=47, bit 15 = direction in wheel mode
 const REG_PRESENT_POS: u8 = 56; // 56..=63 covers pos, speed, load, voltage, temp
+
+/// Writing this to the torque register calibrates the current position as
+/// center (2048) — Feetech "torque enable = 128" calibration trick.
+const TORQUE_CALIBRATE: u8 = 128;
 
 /// Maximum number of servos we track on the bus. Plenty for the ~5-servo
 /// current limit of the General Driver for Robots board.
@@ -374,6 +380,25 @@ impl<'d> St3215Bus<'d> {
         .map(|_| ())
     }
 
+    /// Read the actual torque-enable register rather than the last commanded value.
+    pub async fn read_torque_enabled(&mut self, id: u8) -> Result<bool, St3215Error> {
+        let mut out = [0u8; 1];
+        self.transact(
+            id,
+            INST_READ,
+            &[REG_TORQUE_ENABLE, 1],
+            Some(1),
+            Duration::from_millis(15),
+            &mut out,
+        )
+        .await?;
+        match out[0] {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(St3215Error::BadLength),
+        }
+    }
+
     pub async fn set_torque(&mut self, id: u8, on: bool) -> Result<(), St3215Error> {
         let params = [REG_TORQUE_ENABLE, on as u8];
         let mut scratch = [0u8; 8];
@@ -381,6 +406,105 @@ impl<'d> St3215Bus<'d> {
             id,
             INST_WRITE,
             &params,
+            Some(0),
+            Duration::from_millis(15),
+            &mut scratch,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Persistently calibrate the current physical position as center (2048).
+    pub async fn calibrate_zero(&mut self, id: u8) -> Result<(), St3215Error> {
+        let params = [REG_TORQUE_ENABLE, TORQUE_CALIBRATE];
+        let mut scratch = [0u8; 8];
+        self.transact(
+            id,
+            INST_WRITE,
+            &params,
+            Some(0),
+            Duration::from_millis(15),
+            &mut scratch,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Switch to wheel mode and set a signed continuous-rotation speed.
+    /// `speed = 0` stops; sign selects direction (bit 15 encoding).
+    pub async fn write_wheel_speed(
+        &mut self,
+        id: u8,
+        speed: i16,
+        acc: u8,
+    ) -> Result<(), St3215Error> {
+        let mut scratch = [0u8; 8];
+        // Ensure closed-loop wheel mode.
+        self.transact(
+            id,
+            INST_WRITE,
+            &[REG_MODE, 1],
+            Some(0),
+            Duration::from_millis(15),
+            &mut scratch,
+        )
+        .await?;
+        // Acceleration.
+        self.transact(
+            id,
+            INST_WRITE,
+            &[REG_ACC, acc],
+            Some(0),
+            Duration::from_millis(15),
+            &mut scratch,
+        )
+        .await?;
+        // Goal speed with sign in bit 15.
+        let raw: u16 = if speed < 0 {
+            speed.unsigned_abs() | 0x8000
+        } else {
+            speed as u16
+        };
+        self.transact(
+            id,
+            INST_WRITE,
+            &[REG_GOAL_SPEED, (raw & 0xFF) as u8, (raw >> 8) as u8],
+            Some(0),
+            Duration::from_millis(15),
+            &mut scratch,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Update only the wheel-mode goal speed (sign in bit 15). Assumes the
+    /// servo is already in wheel mode; used by fast control loops.
+    pub async fn write_goal_speed(&mut self, id: u8, speed: i16) -> Result<(), St3215Error> {
+        let raw: u16 = if speed < 0 {
+            speed.unsigned_abs() | 0x8000
+        } else {
+            speed as u16
+        };
+        let mut scratch = [0u8; 8];
+        self.transact(
+            id,
+            INST_WRITE,
+            &[REG_GOAL_SPEED, (raw & 0xFF) as u8, (raw >> 8) as u8],
+            Some(0),
+            Duration::from_millis(15),
+            &mut scratch,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Switch back to normal position-control mode.
+    pub async fn set_servo_mode(&mut self, id: u8) -> Result<(), St3215Error> {
+        let mut scratch = [0u8; 8];
+        self.transact(
+            id,
+            INST_WRITE,
+            &[REG_MODE, 0],
             Some(0),
             Duration::from_millis(15),
             &mut scratch,

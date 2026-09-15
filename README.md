@@ -152,7 +152,9 @@ st 1 wheel -1200 acc 50     # continuous rotation, -4095..=4095
 st 1 servo                  # return to position-control mode
 st 1 setid 2
 st 1 ping
-st 1 state                  # serial pings; use HTTP /st/state for full state
+st 1 state                  # read pos/speed/load/voltage/temp
+st monitor 1                # poll servo 1 and print property changes; press x to stop
+st monitor 1 6              # monitor a range of IDs
 ```
 
 ## BLE GATT API

@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::commands::{
     BATTERY_MV, BATTERY_PCT, Command, MOTOR_COUNT, request_battery_sample, send_command,
 };
+use crate::multiturn::{AxisStatus, MotionCmd, decideg_to_ticks, request_motion};
 use crate::st3215::{MAX_SERVOS, SHARED_BUS, SHARED_LIST};
 use crate::wifi_config::{MAX_PASSWORD_LEN, MAX_SSID_LEN};
 use embassy_futures::select::select;
@@ -79,6 +80,7 @@ fn ble_deinit_for_switch() {
 // ST list:    e3910011-4567-4321-abcd-abcdef012345 (read+notify, 16 IDs)
 // ST cmd:     e3910012-4567-4321-abcd-abcdef012345 (write, 6 bytes)
 // ST state:   e3910013-4567-4321-abcd-abcdef012345 (read, 8 bytes)
+// ST telem:   e3910014-4567-4321-abcd-abcdef012345 (read+notify, 20 bytes)
 
 /// GATT Server definition with our motor control service
 #[gatt_server]
@@ -120,17 +122,49 @@ struct MotorControlService {
     ///   [0x05, id, 0, 0, 0, 0]                          -> READ (refreshes st_state)
     ///   [0x06, from, to, 0, 0, 0]                       -> RESCAN
     ///   [0x07, pos_lo, pos_hi, speed_lo, speed_hi, acc] -> MOVE_DISCOVERED
+    ///   [0x08, id, 0, 0, 0, 0]                          -> CALIBRATE_ZERO
+    ///   [0x09, id, speed_lo, speed_hi, acc, 0]          -> WHEEL
+    ///   [0x0A, id, 0, 0, 0, 0]                          -> SERVO_MODE
+    ///   [0x0B, id, 0, 0, 0, 0]                          -> MT_TRACK
+    ///   [0x0C, id, decideg: i32le]                      -> MT_JOG (relative)
+    ///   [0x0D, id, min0_max1, 0, 0, 0]                  -> MT_MARK
+    ///   [0x0E, id, 0, 0, 0, 0]                          -> MT_SET_ZERO
+    ///   [0x0F, id, pct_x10: u16le, speed: u16le]        -> MT_GOTO_PCT
+    ///   [0x10, id, decideg: i32le]                      -> MT_GOTO_ANGLE
+    ///   [0x11, id, 0, 0, 0, 0]                          -> MT_STOP
+    ///   [0x12, id, dir: i8, speed: u16le, 0]            -> MT_JOG_RUN
+    ///   [0x13, id, 0, 0, 0, 0]                          -> MT_STATUS (pushes 0x02 telemetry frame)
     #[characteristic(uuid = "e3910012-4567-4321-abcd-abcdef012345", write, write_without_response, value = [0u8; 6])]
     st_cmd: [u8; 6],
 
-    /// Last-read ST3215 state: [id, err, pos_lo, pos_hi, load_lo, load_hi, voltage, temp].
+    /// Last-read ST3215 state: [id, err, pos_lo, pos_hi, load_lo, load_hi, voltage, temp, torque].
+    /// Torque is 0 (off), 1 (on), or 0xFF (unknown).
     /// Read-only (no notify); refresh on demand via st_cmd op 0x05 then read.
-    #[characteristic(uuid = "e3910013-4567-4321-abcd-abcdef012345", read, value = [0u8; 8])]
-    st_state: [u8; 8],
+    #[characteristic(uuid = "e3910013-4567-4321-abcd-abcdef012345", read, value = [0, 0xFF, 0, 0, 0, 0, 0, 0, 0xFF])]
+    st_state: [u8; 9],
+
+    /// Telemetry push channel. Typed frames:
+    ///   [0x01, count, (id, pos_lo, pos_hi) * count]  live positions (count <= 5)
+    ///   [0x02, id, flags, cum: i32le, angle_decideg: i32le, pct_x10: i16le,
+    ///    total_decideg: i32le]                       multi-turn axis status
+    /// flags: bit0 tracked, bit1 has_min, bit2 has_max, bit3 has_zero,
+    ///        bit4 moving, bit7 error.
+    ///   [0x03, state: 9 bytes, padding: 10 bytes]    torque/state readback
+    #[characteristic(uuid = "e3910014-4567-4321-abcd-abcdef012345", read, notify, value = [0u8; 20])]
+    st_telemetry: [u8; 20],
 }
 
 /// Default move parameters for BLE commands that omit speed/acc.
 const BLE_DEFAULT_ACC: u8 = 50;
+
+/// Interval between live position polls pushed on the telemetry channel.
+const TELEM_POLL_MS: u64 = 150;
+/// Minimum tick change before a servo position is re-pushed.
+const TELEM_POS_EPSILON: i32 = 4;
+/// Positions per 0x01 frame: 2 header bytes + 5 * 3 = 17 <= 20.
+const TELEM_MAX_PER_FRAME: usize = 5;
+/// Push every position every N polls so late subscribers resync.
+const TELEM_RESYNC_TICKS: u32 = 20;
 
 /// Snapshot the shared servo list into a 16-byte buffer (zero-padded).
 async fn snapshot_list() -> [u8; 16] {
@@ -197,18 +231,19 @@ async fn ble_runner<C: Controller, P: PacketPool>(mut runner: Runner<'_, C, P>) 
     let _ = runner.run().await;
 }
 
-/// Read state of `id` from the bus and push it into the st_state characteristic.
-async fn refresh_st_state<P: PacketPool>(
-    server: &Server<'_>,
-    _conn: &GattConnection<'_, '_, P>,
-    id: u8,
-) {
+/// Read state and torque under the same bus lock. Unknown torque never means off.
+async fn read_st_state(id: u8) -> [u8; 9] {
     let Some(bus) = SHARED_BUS.try_get() else {
-        return;
+        return [id, 0xFF, 0, 0, 0, 0, 0, 0, 0xFF];
     };
     let mut g = bus.lock().await;
-    let payload = match g.read_state(id).await {
+    match g.read_state(id).await {
         Ok(st) => {
+            let torque = g
+                .read_torque_enabled(id)
+                .await
+                .map(u8::from)
+                .unwrap_or(0xFF);
             let pos = st.pos as u16;
             let load = st.load as u16;
             [
@@ -220,12 +255,139 @@ async fn refresh_st_state<P: PacketPool>(
                 (load >> 8) as u8,
                 st.voltage,
                 st.temp,
+                torque,
             ]
         }
-        Err(_) => [id, 0xFF, 0, 0, 0, 0, 0, 0],
-    };
-    drop(g);
+        Err(_) => [id, 0xFF, 0, 0, 0, 0, 0, 0, 0xFF],
+    }
+}
+
+/// Read state of `id` from the bus and push it into the st_state characteristic.
+async fn refresh_st_state<P: PacketPool>(
+    server: &Server<'_>,
+    _conn: &GattConnection<'_, '_, P>,
+    id: u8,
+) {
+    let payload = read_st_state(id).await;
     let _ = server.motor_control.st_state.set(server, &payload);
+}
+
+/// Pack an axis status into a 0x02 telemetry frame.
+fn pack_axis_status(st: &AxisStatus) -> [u8; 20] {
+    let mut f = [0u8; 20];
+    f[0] = 0x02;
+    f[1] = st.id;
+    let mut flags = 1u8;
+    if st.min.is_some() {
+        flags |= 1 << 1;
+    }
+    if st.max.is_some() {
+        flags |= 1 << 2;
+    }
+    if st.zero.is_some() {
+        flags |= 1 << 3;
+    }
+    if st.moving {
+        flags |= 1 << 4;
+    }
+    f[2] = flags;
+    f[3..7].copy_from_slice(&st.cumulative.to_le_bytes());
+    f[7..11].copy_from_slice(&st.angle_decideg.unwrap_or(0).to_le_bytes());
+    let pct = st.pct_x10.unwrap_or(0).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    f[11..13].copy_from_slice(&pct.to_le_bytes());
+    f[13..17].copy_from_slice(&st.total_decideg.to_le_bytes());
+    f
+}
+
+/// Refresh multi-turn status for `id` and push it as a 0x02 telemetry frame.
+async fn push_axis_status<P: PacketPool>(
+    server: &Server<'_>,
+    conn: &GattConnection<'_, '_, P>,
+    id: u8,
+) {
+    let frame = match crate::multiturn::axis_status(id, true).await {
+        Ok(st) => pack_axis_status(&st),
+        Err(_) => {
+            let mut f = [0u8; 20];
+            f[0] = 0x02;
+            f[1] = id;
+            f[2] = 1 << 7;
+            f
+        }
+    };
+    let _ = server.motor_control.st_telemetry.notify(conn, &frame).await;
+}
+
+/// Poll discovered servo positions and push change-filtered 0x01 frames
+/// while a connection is up. Runs selected against the GATT event loop.
+async fn telemetry_task<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>) {
+    let mut last_sent: [(u8, u16); MAX_SERVOS] = [(0, 0); MAX_SERVOS];
+    let mut last_torque: [(u8, u8, u8); MAX_SERVOS] = [(0, 0, 0); MAX_SERVOS];
+    let mut ticks: u32 = 0;
+    loop {
+        Timer::after(Duration::from_millis(TELEM_POLL_MS)).await;
+        ticks = ticks.wrapping_add(1);
+        let force = ticks % TELEM_RESYNC_TICKS == 0;
+
+        let mut ids: heapless::Vec<u8, MAX_SERVOS> = heapless::Vec::new();
+        if let Some(list) = SHARED_LIST.try_get() {
+            let g = list.lock().await;
+            for id in g.iter() {
+                let _ = ids.push(*id);
+            }
+        }
+        let mut changed: heapless::Vec<(u8, u16), MAX_SERVOS> = heapless::Vec::new();
+        for &id in ids.iter() {
+            let state = read_st_state(id).await;
+            let torque_changed = !last_torque.contains(&(id, state[1], state[8]));
+            if force || torque_changed {
+                let mut frame = [0u8; 20];
+                frame[0] = 0x03;
+                frame[1..10].copy_from_slice(&state);
+                if server
+                    .motor_control
+                    .st_telemetry
+                    .notify(conn, &frame)
+                    .await
+                    .is_ok()
+                {
+                    if let Some(slot) = last_torque.iter_mut().find(|s| s.0 == id || s.0 == 0) {
+                        *slot = (id, state[1], state[8]);
+                    }
+                }
+            }
+            if state[1] == 0xFF {
+                continue;
+            }
+            let pos = i16::from_le_bytes([state[2], state[3]]).max(0) as u16;
+            let moved = match last_sent.iter().find(|s| s.0 == id) {
+                Some(s) => (pos as i32 - s.1 as i32).abs() >= TELEM_POS_EPSILON,
+                None => true,
+            };
+            if force || moved {
+                let _ = changed.push((id, pos));
+                if let Some(s) = last_sent.iter_mut().find(|s| s.0 == id) {
+                    s.1 = pos;
+                } else if let Some(free) = last_sent.iter_mut().find(|s| s.0 == 0) {
+                    *free = (id, pos);
+                }
+            }
+        }
+
+        for chunk in changed.chunks(TELEM_MAX_PER_FRAME) {
+            let mut frame = [0u8; 20];
+            frame[0] = 0x01;
+            frame[1] = chunk.len() as u8;
+            for (i, (id, pos)) in chunk.iter().enumerate() {
+                let o = 2 + i * 3;
+                frame[o] = *id;
+                frame[o + 1] = *pos as u8;
+                frame[o + 2] = (*pos >> 8) as u8;
+            }
+            // Fails until the client subscribes; the resync push covers that.
+            let _ = server.motor_control.st_telemetry.notify(conn, &frame).await;
+        }
+    }
 }
 
 /// Handle GATT events (reads/writes) for a single connection
@@ -401,6 +563,65 @@ async fn handle_st_cmd<P: PacketPool>(
         0x0A => {
             send_command(Command::St3215ServoMode { id: data[1] });
         }
+        // -- Multi-turn axis ops (see multiturn.rs) --
+        0x0B => {
+            let _ = request_motion(MotionCmd::Track { id: data[1] });
+        }
+        0x0C => {
+            // JOG { id, decideg: i32le } relative multi-turn move
+            let decideg = i32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+            let _ = request_motion(MotionCmd::Jog {
+                id: data[1],
+                ticks: decideg_to_ticks(decideg),
+                speed: 0,
+            });
+        }
+        0x0D => {
+            let cmd = if data[2] == 0 {
+                MotionCmd::MarkMin { id: data[1] }
+            } else {
+                MotionCmd::MarkMax { id: data[1] }
+            };
+            let _ = request_motion(cmd);
+        }
+        0x0E => {
+            let _ = request_motion(MotionCmd::SetZero { id: data[1] });
+        }
+        0x0F => {
+            // GOTO_PCT { id, pct_x10: u16le, speed: u16le (0 = default) }
+            let pct_x10 = u16::from_le_bytes([data[2], data[3]]).min(1000);
+            let speed = u16::from_le_bytes([data[4], data[5]]);
+            let _ = request_motion(MotionCmd::GotoPct {
+                id: data[1],
+                pct_x10,
+                speed,
+            });
+        }
+        0x10 => {
+            // GOTO_ANGLE { id, decideg: i32le }
+            let decideg = i32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+            let _ = request_motion(MotionCmd::GotoAngle {
+                id: data[1],
+                decideg,
+                speed: 0,
+            });
+        }
+        0x11 => {
+            let _ = request_motion(MotionCmd::Stop { id: data[1] });
+        }
+        0x12 => {
+            // JOG_RUN { id, dir: i8, speed: u16le (0 = default) }
+            let dir = if data[2] as i8 >= 0 { 1 } else { -1 };
+            let speed = u16::from_le_bytes([data[3], data[4]]);
+            let _ = request_motion(MotionCmd::JogRun {
+                id: data[1],
+                dir,
+                speed,
+            });
+        }
+        0x13 => {
+            push_axis_status(server, conn, data[1]).await;
+        }
         _ => println!("[BLE] st_cmd: unknown op 0x{:02X}", op),
     }
 }
@@ -525,7 +746,11 @@ pub async fn ble_task(connector: BleConnector<'static>) {
                         // Push the current list at connect time.
                         let snap = snapshot_list().await;
                         let _ = server.motor_control.st_list.set(server, &snap);
-                        let _ = gatt_events_task(server, &conn).await;
+                        let _ = select(
+                            gatt_events_task(server, &conn),
+                            telemetry_task(server, &conn),
+                        )
+                        .await;
                     }
                     Ok(None) => {}
                     Err(e) => {
