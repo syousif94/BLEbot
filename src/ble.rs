@@ -122,13 +122,12 @@ struct MotorControlService {
     ///   [0x05, id, 0, 0, 0, 0]                          -> READ (refreshes st_state)
     ///   [0x06, from, to, 0, 0, 0]                       -> RESCAN
     ///   [0x07, pos_lo, pos_hi, speed_lo, speed_hi, acc] -> MOVE_DISCOVERED
-    ///   [0x08, id, 0, 0, 0, 0]                          -> CALIBRATE_ZERO
+    ///   [0x08, id, 0, 0, 0, 0]                          -> CALIBRATE_CENTER
     ///   [0x09, id, speed_lo, speed_hi, acc, 0]          -> WHEEL
     ///   [0x0A, id, 0, 0, 0, 0]                          -> SERVO_MODE
     ///   [0x0B, id, 0, 0, 0, 0]                          -> MT_TRACK
     ///   [0x0C, id, decideg: i32le]                      -> MT_JOG (relative)
     ///   [0x0D, id, min0_max1, 0, 0, 0]                  -> MT_MARK
-    ///   [0x0E, id, 0, 0, 0, 0]                          -> MT_SET_ZERO
     ///   [0x0F, id, pct_x10: u16le, speed: u16le]        -> MT_GOTO_PCT
     ///   [0x10, id, decideg: i32le]                      -> MT_GOTO_ANGLE
     ///   [0x11, id, 0, 0, 0, 0]                          -> MT_STOP
@@ -546,7 +545,7 @@ async fn handle_st_cmd<P: PacketPool>(
             move_discovered(pos, speed, data[5]).await;
         }
         0x08 => {
-            send_command(Command::St3215Zero { id: data[1] });
+            send_command(Command::St3215Center { id: data[1] });
         }
         0x09 => {
             let speed = i16::from_le_bytes([data[2], data[3]]);
@@ -583,9 +582,6 @@ async fn handle_st_cmd<P: PacketPool>(
                 MotionCmd::MarkMax { id: data[1] }
             };
             let _ = request_motion(cmd);
-        }
-        0x0E => {
-            let _ = request_motion(MotionCmd::SetZero { id: data[1] });
         }
         0x0F => {
             // GOTO_PCT { id, pct_x10: u16le, speed: u16le (0 = default) }

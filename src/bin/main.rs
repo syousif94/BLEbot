@@ -335,6 +335,20 @@ async fn main(spawner: Spawner) -> ! {
     // Give peripherals a moment to settle.
     Timer::after(Duration::from_millis(50)).await;
     st_rescan(1, 20).await;
+    let startup_servo_ids = shared_list.lock().await.clone();
+    for id in startup_servo_ids {
+        match esp32_http_servo::multiturn::axis_track(id).await {
+            Ok(state) => println!(
+                "ST3215[{}] startup: center_offset={} ticks angle={}{}.{}deg",
+                id,
+                state.cumulative,
+                if state.total_decideg < 0 { "-" } else { "" },
+                state.total_decideg.unsigned_abs() / 10,
+                state.total_decideg.unsigned_abs() % 10,
+            ),
+            Err(error) => println!("ST3215[{}] startup position error: {:?}", id, error),
+        }
+    }
 
     // -- Command loop ---------------------------------------------------
     command_loop(&mut motors, &display_sender).await
@@ -550,12 +564,12 @@ async fn command_loop<M: MotorControl>(
                         }
                     }
                 }
-                Command::St3215Zero { id } => {
+                Command::St3215Center { id } => {
                     if let Some(bus) = SHARED_BUS.try_get() {
                         let mut g = bus.lock().await;
-                        match g.calibrate_zero(id).await {
-                            Ok(()) => println!("ST3215[{}] zero calibrated", id),
-                            Err(e) => println!("ST3215[{}] zero error: {:?}", id, e),
+                        match g.calibrate_center(id).await {
+                            Ok(()) => println!("ST3215[{}] center calibrated", id),
+                            Err(e) => println!("ST3215[{}] center calibration error: {:?}", id, e),
                         }
                     }
                 }
@@ -606,16 +620,27 @@ async fn command_loop<M: MotorControl>(
                     if let Some(bus) = SHARED_BUS.try_get() {
                         let mut g = bus.lock().await;
                         match g.read_state(id).await {
-                            Ok(s) => println!(
-                                "ST3215[{}] pos={} speed={} load={} voltage={}.{}V temp={}C",
-                                id,
-                                s.pos,
-                                s.speed,
-                                s.load,
-                                s.voltage / 10,
-                                s.voltage % 10,
-                                s.temp
-                            ),
+                            Ok(s) => {
+                                let torque = match g.read_torque_enabled(id).await {
+                                    Ok(true) => "on",
+                                    Ok(false) => "off",
+                                    Err(e) => {
+                                        println!("ST3215[{}] torque read error: {:?}", id, e);
+                                        "unknown"
+                                    }
+                                };
+                                println!(
+                                    "ST3215[{}] pos={} speed={} load={} voltage={}.{}V temp={}C torque={}",
+                                    id,
+                                    s.pos,
+                                    s.speed,
+                                    s.load,
+                                    s.voltage / 10,
+                                    s.voltage % 10,
+                                    s.temp,
+                                    torque
+                                );
+                            }
                             Err(e) => println!("ST3215[{}] state error: {:?}", id, e),
                         }
                     }

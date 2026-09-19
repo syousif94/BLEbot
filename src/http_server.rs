@@ -521,7 +521,7 @@ async fn st_torque_response(id: u8, enable: bool) -> JsonResponse {
     }
 }
 
-async fn st_zero_response(id: u8) -> JsonResponse {
+async fn st_center_response(id: u8) -> JsonResponse {
     if !validate_st_id(id) {
         return json_error(StatusCode::BAD_REQUEST, "Servo ID must be 1-253");
     }
@@ -533,8 +533,8 @@ async fn st_zero_response(id: u8) -> JsonResponse {
     };
 
     let mut bus_guard = bus.lock().await;
-    match bus_guard.calibrate_zero(id).await {
-        Ok(()) => json_ok(alloc::format!(r#"{{"ok":true,"id":{},"zero":true}}"#, id)),
+    match bus_guard.calibrate_center(id).await {
+        Ok(()) => json_ok(alloc::format!(r#"{{"ok":true,"id":{},"center":true}}"#, id)),
         Err(e) => json_response(
             StatusCode::BAD_GATEWAY,
             alloc::format!(r#"{{"ok":false,"id":{},"error":"{:?}"}}"#, id, e),
@@ -788,7 +788,6 @@ fn mt_error_response(id: u8, e: AxisError) -> JsonResponse {
         AxisError::NoSlot => (StatusCode::BAD_REQUEST, "no free tracking slots"),
         AxisError::NotTracked => (StatusCode::BAD_REQUEST, "axis not tracked; call /track first"),
         AxisError::NoMarks => (StatusCode::BAD_REQUEST, "mark min and max first"),
-        AxisError::NoZero => (StatusCode::BAD_REQUEST, "set a zero mark first (/setzero)"),
         AxisError::BusUnavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             "ST3215 bus not initialized",
@@ -892,7 +891,7 @@ async fn st_id_route(id: u8, path: Path<'_>, query: Query<'_>) -> JsonResponse {
         ("torque", Some("0")) => st_torque_response(id, false).await,
         ("torque", Some("1")) => st_torque_response(id, true).await,
         ("torque", Some(_)) => json_error(StatusCode::BAD_REQUEST, "Torque value must be 0 or 1"),
-        ("zero", None) => st_zero_response(id).await,
+        ("center", None) => st_center_response(id).await,
         ("wheel", Some(a)) => match a.parse::<i16>() {
             Ok(speed) => st_wheel_response(id, speed, query).await,
             Err(_) => json_error(StatusCode::BAD_REQUEST, "Wheel speed must be -4095..=4095"),
@@ -906,7 +905,6 @@ async fn st_id_route(id: u8, path: Path<'_>, query: Query<'_>) -> JsonResponse {
         ("track", None) => mt_result_response(id, multiturn::axis_track(id).await),
         ("mark", Some("min")) => mt_result_response(id, multiturn::axis_mark(id, Mark::Min).await),
         ("mark", Some("max")) => mt_result_response(id, multiturn::axis_mark(id, Mark::Max).await),
-        ("setzero", None) => mt_result_response(id, multiturn::axis_set_zero(id).await),
         ("mstat", None) => mt_result_response(id, multiturn::axis_status(id, true).await),
         ("mstop", None) => mt_queue_response(id, MotionCmd::Stop { id }, "stop"),
         ("jog", Some("cw")) => {
@@ -944,20 +942,13 @@ async fn st_id_route(id: u8, path: Path<'_>, query: Query<'_>) -> JsonResponse {
         },
         ("angle", Some(a)) => match a.parse::<f32>() {
             Ok(deg) => {
-                // Early feedback: angle needs a zero mark.
-                match multiturn::axis_status(id, false).await {
-                    Ok(st) if st.zero.is_none() => mt_error_response(id, AxisError::NoZero),
-                    Err(e) => mt_error_response(id, e),
-                    Ok(_) => {
-                        let speed = mt_speed(query);
-                        let decideg = round_f32(deg * 10.0);
-                        mt_queue_response(
-                            id,
-                            MotionCmd::GotoAngle { id, decideg, speed },
-                            "goto_angle",
-                        )
-                    }
-                }
+                let speed = mt_speed(query);
+                let decideg = round_f32(deg * 10.0);
+                mt_queue_response(
+                    id,
+                    MotionCmd::GotoAngle { id, decideg, speed },
+                    "goto_angle",
+                )
             }
             Err(_) => json_error(StatusCode::BAD_REQUEST, "Angle must be a number in degrees"),
         },

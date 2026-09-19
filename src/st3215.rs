@@ -60,6 +60,7 @@ pub enum St3215Error {
     BadHeader,
     BadChecksum,
     BadLength,
+    UnknownPositionReference,
     UartTx,
     UartRx,
     /// Status packet's error byte was non-zero.
@@ -121,11 +122,12 @@ fn to_signed_10(raw: u16) -> i16 {
 
 pub struct St3215Bus<'d> {
     uart: Uart<'d, Blocking>,
+    wheel_offsets: Vec<(u8, u16), MAX_SERVOS>,
 }
 
 impl<'d> St3215Bus<'d> {
     pub fn new(uart: Uart<'d, Blocking>) -> Self {
-        Self { uart }
+        Self { uart, wheel_offsets: Vec::new() }
     }
 
     /// Drain any stale bytes sitting in the RX FIFO.
@@ -415,7 +417,7 @@ impl<'d> St3215Bus<'d> {
     }
 
     /// Persistently calibrate the current physical position as center (2048).
-    pub async fn calibrate_zero(&mut self, id: u8) -> Result<(), St3215Error> {
+    pub async fn calibrate_center(&mut self, id: u8) -> Result<(), St3215Error> {
         let params = [REG_TORQUE_ENABLE, TORQUE_CALIBRATE];
         let mut scratch = [0u8; 8];
         self.transact(
@@ -427,6 +429,7 @@ impl<'d> St3215Bus<'d> {
             &mut scratch,
         )
         .await?;
+        crate::multiturn::axis_center_calibrated(id).await;
         Ok(())
     }
 
@@ -438,17 +441,35 @@ impl<'d> St3215Bus<'d> {
         speed: i16,
         acc: u8,
     ) -> Result<(), St3215Error> {
+        let mode = self.read_mode(id).await?;
+        if mode == 0 {
+            if !self.wheel_offsets.iter().any(|entry| entry.0 == id)
+                && self.wheel_offsets.is_full()
+            {
+                return Err(St3215Error::UnknownPositionReference);
+            }
+            let state = self.read_state(id).await?;
+            let position = (state.pos as i32).rem_euclid(4096) as u16;
+            crate::multiturn::axis_position_sample(id, state.pos).await;
+            self.write_pos(id, position, 0, acc).await?;
+            self.write_mode(id, 1).await?;
+            Timer::after(Duration::from_millis(30)).await;
+            let wheel = self.read_state(id).await?;
+            let offset = (wheel.pos as i32 - position as i32).rem_euclid(4096) as u16;
+            if let Some(entry) = self.wheel_offsets.iter_mut().find(|entry| entry.0 == id) {
+                entry.1 = offset;
+            } else {
+                self.wheel_offsets.push((id, offset))
+                    .map_err(|_| St3215Error::UnknownPositionReference)?;
+            }
+            crate::multiturn::axis_mode_changed(id, wheel.pos).await;
+        } else if mode != 1 {
+            return Err(St3215Error::UnknownPositionReference);
+        } else if !self.wheel_offsets.iter().any(|entry| entry.0 == id) {
+            self.write_goal_speed(id, 0).await?;
+            return Err(St3215Error::UnknownPositionReference);
+        }
         let mut scratch = [0u8; 8];
-        // Ensure closed-loop wheel mode.
-        self.transact(
-            id,
-            INST_WRITE,
-            &[REG_MODE, 1],
-            Some(0),
-            Duration::from_millis(15),
-            &mut scratch,
-        )
-        .await?;
         // Acceleration.
         self.transact(
             id,
@@ -498,19 +519,62 @@ impl<'d> St3215Bus<'d> {
         Ok(())
     }
 
-    /// Switch back to normal position-control mode.
-    pub async fn set_servo_mode(&mut self, id: u8) -> Result<(), St3215Error> {
+    async fn read_mode(&mut self, id: u8) -> Result<u8, St3215Error> {
+        let mut out = [0u8; 1];
+        self.transact(id, INST_READ, &[REG_MODE, 1], Some(1),
+            Duration::from_millis(15), &mut out).await?;
+        Ok(out[0])
+    }
+
+    async fn write_mode(&mut self, id: u8, mode: u8) -> Result<(), St3215Error> {
         let mut scratch = [0u8; 8];
         self.transact(
             id,
             INST_WRITE,
-            &[REG_MODE, 0],
+            &[REG_MODE, mode],
             Some(0),
             Duration::from_millis(15),
             &mut scratch,
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn set_servo_mode(&mut self, id: u8) -> Result<(), St3215Error> {
+        self.hold_current_position(id, 500, 50).await
+    }
+
+    pub async fn hold_current_position(
+        &mut self,
+        id: u8,
+        speed: u16,
+        acc: u8,
+    ) -> Result<(), St3215Error> {
+        let mode = self.read_mode(id).await?;
+        let offset = match mode {
+            0 => 0,
+            1 => {
+                self.write_goal_speed(id, 0).await?;
+                Timer::after(Duration::from_millis(30)).await;
+                self.wheel_offsets.iter().find(|entry| entry.0 == id)
+                    .map(|entry| entry.1)
+                    .ok_or(St3215Error::UnknownPositionReference)?
+            }
+            _ => return Err(St3215Error::UnknownPositionReference),
+        };
+        let state = self.read_state(id).await?;
+        crate::multiturn::axis_position_sample(id, state.pos).await;
+        let position = (state.pos as i32 - offset as i32).rem_euclid(4096) as u16;
+        self.write_pos(id, position, 0, acc).await?;
+        if mode == 1 {
+            self.write_mode(id, 0).await?;
+            crate::multiturn::axis_mode_changed(id, position as i16).await;
+            Timer::after(Duration::from_millis(30)).await;
+            let settled = self.read_state(id).await?;
+            crate::multiturn::axis_position_sample(id, settled.pos).await;
+        }
+        self.write_goal_speed(id, speed.min(i16::MAX as u16) as i16).await?;
+        self.set_torque(id, true).await
     }
 
     /// Change a servo's ID. Unlocks EEPROM (reg 55 = 0), writes new ID

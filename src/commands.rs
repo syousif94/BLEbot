@@ -91,8 +91,8 @@ pub enum Command {
     },
     /// Enable/disable torque on a single servo
     St3215Torque { id: u8, enable: bool },
-    /// Persistently calibrate the current physical position as zero/home.
-    St3215Zero { id: u8 },
+    /// Persistently calibrate the current physical position as center (2048).
+    St3215Center { id: u8 },
     /// Drive a servo in 360-degree wheel mode with signed speed.
     St3215Wheel { id: u8, speed: i16, acc: u8 },
     /// Switch a servo back to normal position-control mode.

@@ -6,13 +6,13 @@
 //! parallel gripper, wide-range joints).
 //!
 //! Calibration is position-based: disable torque, move the mechanism by
-//! hand, then `mark min` / `mark max` / `setzero` at the current physical
+//! hand, then `mark min` / `mark max` at the current physical
 //! position. A background poll keeps the counter tracking while torque is
 //! off. All state is RAM-only — re-home after reboot.
 //!
 //! Mappings:
 //! - Percent: 0.0..=100.0% linearly between the min and max marks.
-//! - Angle: signed degrees relative to the zero mark, clamped to marks.
+//! - Angle: signed degrees relative to hardware center, clamped to marks.
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
@@ -55,7 +55,6 @@ struct Axis {
     last_raw: u16,
     min: Option<i32>,
     max: Option<i32>,
-    zero: Option<i32>,
     moving: bool,
 }
 
@@ -65,9 +64,17 @@ const FREE_AXIS: Axis = Axis {
     last_raw: 0,
     min: None,
     max: None,
-    zero: None,
     moving: false,
 };
+
+fn centered_axis(id: u8, raw: u16) -> Axis {
+    Axis {
+        id,
+        cumulative: raw as i32 - TICKS_PER_REV / 2,
+        last_raw: raw,
+        ..FREE_AXIS
+    }
+}
 
 static AXES: Mutex<CriticalSectionRawMutex, [Axis; MAX_SERVOS]> =
     Mutex::new([FREE_AXIS; MAX_SERVOS]);
@@ -76,10 +83,11 @@ static AXES: Mutex<CriticalSectionRawMutex, [Axis; MAX_SERVOS]> =
 #[derive(Debug, Clone, Copy)]
 pub struct AxisStatus {
     pub id: u8,
+    pub raw_position: u16,
     pub cumulative: i32,
-    /// Total travel from the tracking baseline, deci-degrees.
+    /// Signed displacement from hardware center, deci-degrees.
     pub total_decideg: i32,
-    /// Angle relative to the zero mark, deci-degrees (needs `setzero`).
+    /// Angle relative to hardware center.
     pub angle_decideg: Option<i32>,
     /// Position between marks in tenths of a percent (needs both marks).
     pub pct_x10: Option<i32>,
@@ -98,13 +106,14 @@ fn status_of(a: &Axis) -> AxisStatus {
     };
     AxisStatus {
         id: a.id,
+        raw_position: a.last_raw,
         cumulative: a.cumulative,
         total_decideg: ticks_to_decideg(a.cumulative),
-        angle_decideg: a.zero.map(|z| ticks_to_decideg(a.cumulative - z)),
+        angle_decideg: Some(ticks_to_decideg(a.cumulative)),
         pct_x10,
         min: a.min,
         max: a.max,
-        zero: a.zero,
+        zero: Some(0),
         moving: a.moving,
     }
 }
@@ -117,8 +126,6 @@ pub enum AxisError {
     NotTracked,
     /// Percent move requires both min and max marks.
     NoMarks,
-    /// Angle move requires a zero mark.
-    NoZero,
     BusUnavailable,
     Bus(St3215Error),
 }
@@ -136,14 +143,13 @@ pub enum MotionCmd {
     Track { id: u8 },
     MarkMin { id: u8 },
     MarkMax { id: u8 },
-    SetZero { id: u8 },
     /// Relative move in encoder ticks (may span many revolutions).
     Jog { id: u8, ticks: i32, speed: u16 },
     /// Continuous jog until `Stop` or a travel limit. `dir`: +1 / -1.
     JogRun { id: u8, dir: i8, speed: u16 },
     /// Go to percent of marked travel, tenths of a percent (0..=1000).
     GotoPct { id: u8, pct_x10: u16, speed: u16 },
-    /// Go to angle relative to zero mark, deci-degrees.
+    /// Go to angle relative to hardware center, deci-degrees.
     GotoAngle { id: u8, decideg: i32, speed: u16 },
     Stop { id: u8 },
     /// Refresh and print status to the console.
@@ -154,6 +160,9 @@ static MOTION: Channel<CriticalSectionRawMutex, MotionCmd, 4> = Channel::new();
 
 /// Queue a motion command. Returns false if the queue is full.
 pub fn request_motion(cmd: MotionCmd) -> bool {
+    if matches!(cmd, MotionCmd::Jog { ticks: 0, .. }) {
+        return true;
+    }
     MOTION.try_send(cmd).is_ok()
 }
 
@@ -163,17 +172,13 @@ fn wrap_delta(raw: u16, last: u16) -> i32 {
     ((raw as i32 - last as i32 + TICKS_PER_REV / 2).rem_euclid(TICKS_PER_REV)) - TICKS_PER_REV / 2
 }
 
-async fn read_raw(id: u8) -> Result<u16, AxisError> {
-    let bus = SHARED_BUS.try_get().ok_or(AxisError::BusUnavailable)?;
-    let mut guard = bus.lock().await;
-    let state = guard.read_state(id).await.map_err(AxisError::Bus)?;
-    Ok((state.pos as i32).rem_euclid(TICKS_PER_REV) as u16)
-}
-
 /// Start (or refresh) tracking of `id`. Reads the current position and
 /// unwraps it against the last known raw value.
 pub async fn axis_track(id: u8) -> Result<AxisStatus, AxisError> {
-    let raw = read_raw(id).await?;
+    let bus = SHARED_BUS.try_get().ok_or(AxisError::BusUnavailable)?;
+    let mut guard = bus.lock().await;
+    let state = guard.read_state(id).await.map_err(AxisError::Bus)?;
+    let raw = (state.pos as i32).rem_euclid(TICKS_PER_REV) as u16;
     let mut axes = AXES.lock().await;
     if let Some(a) = axes.iter_mut().find(|a| a.id == id) {
         a.cumulative += wrap_delta(raw, a.last_raw);
@@ -183,12 +188,31 @@ pub async fn axis_track(id: u8) -> Result<AxisStatus, AxisError> {
     let Some(slot) = axes.iter_mut().find(|a| a.id == 0) else {
         return Err(AxisError::NoSlot);
     };
-    *slot = Axis {
-        id,
-        last_raw: raw,
-        ..FREE_AXIS
-    };
+    *slot = centered_axis(id, raw);
     Ok(status_of(slot))
+}
+
+pub async fn axis_center_calibrated(id: u8) {
+    let mut axes = AXES.lock().await;
+    if let Some(axis) = axes.iter_mut().find(|axis| axis.id == id) {
+        *axis = centered_axis(id, (TICKS_PER_REV / 2) as u16);
+    }
+}
+
+pub async fn axis_mode_changed(id: u8, position: i16) {
+    let mut axes = AXES.lock().await;
+    if let Some(axis) = axes.iter_mut().find(|axis| axis.id == id) {
+        axis.last_raw = (position as i32).rem_euclid(TICKS_PER_REV) as u16;
+    }
+}
+
+pub async fn axis_position_sample(id: u8, position: i16) {
+    let raw = (position as i32).rem_euclid(TICKS_PER_REV) as u16;
+    let mut axes = AXES.lock().await;
+    if let Some(axis) = axes.iter_mut().find(|axis| axis.id == id) {
+        axis.cumulative += wrap_delta(raw, axis.last_raw);
+        axis.last_raw = raw;
+    }
 }
 
 /// Mark the current physical position as the min or max travel endpoint.
@@ -204,18 +228,6 @@ pub async fn axis_mark(id: u8, which: Mark) -> Result<AxisStatus, AxisError> {
         Mark::Min => a.min = Some(a.cumulative),
         Mark::Max => a.max = Some(a.cumulative),
     }
-    Ok(status_of(a))
-}
-
-/// Mark the current physical position as the zero angle. Auto-tracks.
-pub async fn axis_set_zero(id: u8) -> Result<AxisStatus, AxisError> {
-    axis_track(id).await?;
-    let mut axes = AXES.lock().await;
-    let a = axes
-        .iter_mut()
-        .find(|a| a.id == id)
-        .ok_or(AxisError::NotTracked)?;
-    a.zero = Some(a.cumulative);
     Ok(status_of(a))
 }
 
@@ -256,12 +268,10 @@ async fn poll_active() {
         }
     }
     for id in ids {
-        let raw = {
-            let mut guard = bus.lock().await;
-            match guard.read_state(id).await {
-                Ok(s) => (s.pos as i32).rem_euclid(TICKS_PER_REV) as u16,
-                Err(_) => continue,
-            }
+        let mut guard = bus.lock().await;
+        let raw = match guard.read_state(id).await {
+            Ok(s) => (s.pos as i32).rem_euclid(TICKS_PER_REV) as u16,
+            Err(_) => continue,
         };
         let mut axes = AXES.lock().await;
         if let Some(a) = axes.iter_mut().find(|a| a.id == id) {
@@ -286,14 +296,21 @@ async fn limits_of(id: u8) -> (Option<i32>, Option<i32>) {
 
 fn print_status(prefix: &str, st: &AxisStatus) {
     println!(
-        "MT[{}] {}: cum={} total={}.{}deg angle={} pct={} min={:?} max={:?} zero={:?}{}",
+        "MT[{}] {}: raw={} cum={} total={}{}.{}deg angle={} pct={} min={:?} max={:?} zero={:?}{}",
         st.id,
         prefix,
+        st.raw_position,
         st.cumulative,
-        st.total_decideg / 10,
-        (st.total_decideg % 10).abs(),
+        if st.total_decideg < 0 { "-" } else { "" },
+        st.total_decideg.unsigned_abs() / 10,
+        st.total_decideg.unsigned_abs() % 10,
         match st.angle_decideg {
-            Some(d) => alloc::format!("{}.{}deg", d / 10, (d % 10).abs()),
+            Some(angle) => alloc::format!(
+                "{}{}.{}deg",
+                if angle < 0 { "-" } else { "" },
+                angle.unsigned_abs() / 10,
+                angle.unsigned_abs() % 10,
+            ),
             None => alloc::format!("-"),
         },
         match st.pct_x10 {
@@ -360,13 +377,6 @@ async fn process_cmd(cmd: MotionCmd) -> Option<MotionCmd> {
             }
             None
         }
-        MotionCmd::SetZero { id } => {
-            match axis_set_zero(id).await {
-                Ok(st) => print_status("setzero", &st),
-                Err(e) => print_err(id, "setzero", e),
-            }
-            None
-        }
         MotionCmd::Status { id } => {
             match axis_status(id, true).await {
                 Ok(st) => print_status("status", &st),
@@ -413,15 +423,7 @@ async fn process_cmd(cmd: MotionCmd) -> Option<MotionCmd> {
             }
         },
         MotionCmd::GotoAngle { id, decideg, speed } => match axis_track(id).await {
-            Ok(st) => match st.zero {
-                Some(zero) => {
-                    run_move(id, Some(zero + decideg_to_ticks(decideg)), 0, speed).await
-                }
-                None => {
-                    print_err(id, "goto angle", AxisError::NoZero);
-                    None
-                }
-            },
+            Ok(_) => run_move(id, Some(decideg_to_ticks(decideg)), 0, speed).await,
             Err(e) => {
                 print_err(id, "goto angle", e);
                 None
@@ -452,15 +454,25 @@ async fn run_move(id: u8, target: Option<i32>, dir: i8, speed: u16) -> Option<Mo
         None => lo,
     };
 
+    if let Ok(state) = axis_status(id, false).await {
+        print_status("before wheel mode", &state);
+    }
     {
         let mut guard = bus.lock().await;
-        let _ = guard.set_torque(id, true).await;
         if let Err(e) = guard.write_wheel_speed(id, 0, MOVE_ACC).await {
             println!("MT[{}] move: wheel mode error: {:?}", id, e);
             return None;
         }
+        if let Err(e) = guard.set_torque(id, true).await {
+            println!("MT[{}] move: torque error: {:?}", id, e);
+            return None;
+        }
     }
     set_moving(id, true).await;
+    match axis_track(id).await {
+        Ok(state) => print_status("wheel mode", &state),
+        Err(error) => print_err(id, "wheel mode position", error),
+    }
     match target {
         Some(t) => println!("MT[{}] move -> {} ticks @ {}", id, t, speed),
         None => println!("MT[{}] jog {} @ {}", id, if dir >= 0 { "cw" } else { "ccw" }, speed),
@@ -526,16 +538,22 @@ async fn run_move(id: u8, target: Option<i32>, dir: i8, speed: u16) -> Option<Mo
     // does not actively hold — matters for grippers under load).
     {
         let mut guard = bus.lock().await;
-        let _ = guard.write_goal_speed(id, 0).await;
+        if let Err(e) = guard.write_goal_speed(id, 0).await {
+            println!("MT[{}] move: stop error: {:?}", id, e);
+        }
     }
     Timer::after(Duration::from_millis(30)).await;
     poll_active().await;
-    let hold_raw = axis_snapshot(id).await.map_or(0, |a| a.last_raw);
+    if let Ok(state) = axis_status(id, false).await {
+        print_status("before position hold", &state);
+    }
     {
         let mut guard = bus.lock().await;
-        let _ = guard.set_servo_mode(id).await;
-        let _ = guard.write_pos(id, hold_raw, HOLD_SPEED, HOLD_ACC).await;
+        if let Err(e) = guard.hold_current_position(id, HOLD_SPEED, HOLD_ACC).await {
+            println!("MT[{}] move: hold error: {:?}", id, e);
+        }
     }
+    poll_active().await;
     set_moving(id, false).await;
     if let Ok(st) = axis_status(id, false).await {
         print_status("done", &st);

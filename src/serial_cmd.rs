@@ -12,22 +12,21 @@
 //!   st <id> pos <v>                — move servo to pos 0..=4095
 //!     [speed <s>] [acc <a>]         (alias: st <id> p <v>)
 //!   st <id> torque <0|1>           — enable/disable torque (alias t)
-//!   st <id> zero                   — calibrate current position as zero/home
+//!   st <id> center                 — calibrate current position as center (2048)
 //!   st <id> wheel <speed>          — continuous rotation signed speed
 //!     [acc <a>]                     (speed -4095..=4095, 0 stops)
 //!   st <id> servo                  — switch back to position-control mode
 //!   st <id> setid <new>            — change servo ID (auto-rescans)
 //!   st <id> ping                   — ping a single servo
-//!   st <id> state                  — read pos/speed/load/V/T
+//!   st <id> state                  — read pos/speed/load/V/T/torque
 //!   st monitor <from> [to]         — poll servos and print property
 //!                                    changes until 'x' is pressed
 //!   st <id> track                  — start multi-turn tracking at current pos
 //!   st <id> jog <±deg> [speed <s>] — relative multi-turn move (e.g. jog -720)
 //!   st <id> jog cw|ccw [speed <s>] — continuous jog until mstop / limit
 //!   st <id> mark min|max           — set travel endpoint at current position
-//!   st <id> setzero                — set angle zero at current position
 //!   st <id> goto <pct> [speed <s>] — go to 0..=100% of marked travel
-//!   st <id> angle <±deg> [speed]   — go to angle relative to zero mark
+//!   st <id> angle <±deg> [speed]   — go to angle relative to center
 //!   st <id> mstop                  — abort multi-turn move
 //!   st <id> mstat                  — print multi-turn status
 //!   wifi <ssid> <password>         — save WiFi credentials
@@ -348,7 +347,7 @@ fn parse_st(input: &str) -> bool {
     };
     if tcount < 2 {
         println!(
-            "usage: st <id> <pos|p|torque|t|zero|wheel|servo|setid|ping|state|track|jog|mark|setzero|goto|angle|mstop|mstat> ..."
+            "usage: st <id> <pos|p|torque|t|center|wheel|servo|setid|ping|state|track|jog|mark|goto|angle|mstop|mstat> ..."
         );
         return true;
     }
@@ -399,9 +398,9 @@ fn parse_st(input: &str) -> bool {
             send_command(Command::St3215Torque { id, enable });
             println!("Serial: st {} torque={}", id, enable);
         }
-        "zero" => {
-            send_command(Command::St3215Zero { id });
-            println!("Serial: st {} zero calibration requested", id);
+        "center" => {
+            send_command(Command::St3215Center { id });
+            println!("Serial: st {} center calibration requested", id);
         }
         "wheel" | "w" => {
             let Some(speed) = toks.get(2).and_then(|s| s.parse::<i16>().ok()) else {
@@ -460,9 +459,6 @@ fn parse_st(input: &str) -> bool {
             Some(&"max") => queue_motion(MotionCmd::MarkMax { id }),
             _ => println!("usage: st <id> mark <min|max>"),
         },
-        "setzero" => {
-            queue_motion(MotionCmd::SetZero { id });
-        }
         "jog" => {
             let speed = parse_mt_speed(&toks, 3);
             match toks.get(2) {

@@ -9,7 +9,7 @@ For the full endpoint and BLE characteristic reference, see [API.md](API.md).
 ## Features
 
 - ST3215 bus servo control over UART1 at 1 Mbps.
-- Raw position moves, multi-servo sync-write moves, torque enable/disable, ID changes, ping, scan, state reads, zero calibration, wheel mode, and servo mode restore.
+- Raw position moves, multi-servo sync-write moves, torque enable/disable, ID changes, ping, scan, state reads, center calibration, wheel mode, and servo mode restore.
 - Motor control through a unified command channel shared by serial, HTTP, and BLE.
 - Default `two_motor` build for a TB6612 driver with optional INA219 battery telemetry.
 - Optional `four_motor` build for four H-bridge channels. This build is currently guarded in code because one motor pin conflicts with the ST3215 TX line.
@@ -119,7 +119,7 @@ curl 'http://192.168.1.100/st/scan?from=1&to=20'
 curl 'http://192.168.1.100/st/1/pos/2048?speed=1500&acc=50'
 curl 'http://192.168.1.100/st/all?1=2048&2=1024&speed=1500&acc=50'
 curl http://192.168.1.100/st/1/torque/1
-curl http://192.168.1.100/st/1/zero
+curl http://192.168.1.100/st/1/center
 curl 'http://192.168.1.100/st/1/wheel/-1200?acc=50'
 curl http://192.168.1.100/st/1/mode/servo
 curl http://192.168.1.100/st/1/ping
@@ -145,17 +145,37 @@ st scan 1 40                # scan a custom ID range
 st 1 pos 2048 speed 1500 acc 50
 st all 1=2048 2=1024 speed 1500 acc 50
 
+# ST3215 multi-turn angle movement
+st 1 track                  # start multi-turn tracking at the current position
+st 1 angle 90 speed 500      # move to +90 degrees relative to center
+st 1 jog 45 speed 500        # move +45 degrees from the current position
+st 1 jog -720 speed 500      # move back two full turns
+st 1 jog cw speed 500        # continuous jog; use ccw for the opposite direction
+st 1 mstop                  # stop multi-turn motion
+st 1 mstat                  # print multi-turn status
+
+# ST3215 multi-turn travel marks
+st 1 mark min               # record the current position as the minimum endpoint
+st 1 mark max               # record the current position as the maximum endpoint
+st 1 goto 50 speed 500       # move to 50% of the marked travel
+
 # ST3215 maintenance and modes
 st 1 torque 1
-st 1 zero                   # calibrate current physical position as zero/home
+st 1 center                 # calibrate current physical position as center (2048)
 st 1 wheel -1200 acc 50     # continuous rotation, -4095..=4095
 st 1 servo                  # return to position-control mode
 st 1 setid 2
 st 1 ping
-st 1 state                  # read pos/speed/load/voltage/temp
+st 1 state                  # read pos/speed/load/voltage/temp/torque (on/off/unknown)
 st monitor 1                # poll servo 1 and print property changes; press x to stop
 st monitor 1 6              # monitor a range of IDs
 ```
+
+Use `angle` to set an angle target and `jog` to move by an angle; `setangle` and `movebyangle` are not serial command names. Both accept signed degrees, including multiple revolutions, and an optional `speed <s>` argument. Angle zero is always hardware center (raw 2048). Numeric `jog` is relative to the current position. `jog 0` is a no-op: it does not change mode, torque, or an active move. Use `mstop` to stop a multi-turn move, or `angle 0` to move to center.
+
+`track` reads the current encoder position and starts a software multi-turn counter relative to hardware center on first use (`raw - 2048` ticks). Repeating it refreshes the counter without resetting accumulated travel or existing marks. It does not change center or command movement. Nonzero `jog`, `mark`, `goto`, `angle`, and `mstat` automatically start tracking if needed, so an explicit `track` command is optional. Accumulated turns are RAM-only and cannot be recovered after a firmware restart.
+
+Move to each desired travel endpoint before recording `mark min` and `mark max`. `goto` accepts `0..=100` percent and requires two distinct endpoint marks. Multi-turn moves respect marked travel limits; continuous `jog cw` or `jog ccw` runs until stopped or a limit is reached. With the motor idle, `center` stores the current physical position as raw 2048 in servo EEPROM and resets angle and turns to zero. It also clears travel limits, which must be re-marked afterward.
 
 ## BLE GATT API
 
