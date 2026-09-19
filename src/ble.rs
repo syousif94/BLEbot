@@ -322,21 +322,22 @@ async fn push_axis_status<P: PacketPool>(
 async fn telemetry_task<P: PacketPool>(server: &Server<'_>, conn: &GattConnection<'_, '_, P>) {
     let mut last_sent: [(u8, u16); MAX_SERVOS] = [(0, 0); MAX_SERVOS];
     let mut last_torque: [(u8, u8, u8); MAX_SERVOS] = [(0, 0, 0); MAX_SERVOS];
+    let mut last_list: Option<[u8; 16]> = None;
     let mut ticks: u32 = 0;
     loop {
         Timer::after(Duration::from_millis(TELEM_POLL_MS)).await;
         ticks = ticks.wrapping_add(1);
         let force = ticks % TELEM_RESYNC_TICKS == 0;
 
-        let mut ids: heapless::Vec<u8, MAX_SERVOS> = heapless::Vec::new();
-        if let Some(list) = SHARED_LIST.try_get() {
-            let g = list.lock().await;
-            for id in g.iter() {
-                let _ = ids.push(*id);
+        let ids = snapshot_list().await;
+        if force || last_list != Some(ids) {
+            let _ = server.motor_control.st_list.set(server, &ids);
+            if server.motor_control.st_list.notify(conn, &ids).await.is_ok() {
+                last_list = Some(ids);
             }
         }
         let mut changed: heapless::Vec<(u8, u16), MAX_SERVOS> = heapless::Vec::new();
-        for &id in ids.iter() {
+        for &id in ids.iter().filter(|&&id| id != 0) {
             let state = read_st_state(id).await;
             let torque_changed = !last_torque.contains(&(id, state[1], state[8]));
             if force || torque_changed {
