@@ -26,6 +26,9 @@
 //!   st <id> jog cw|ccw [speed <s>] — continuous jog until mstop / limit
 //!   st <id> mark min|max           — set travel endpoint at current position
 //!   st <id> goto <pct> [speed <s>] — go to 0..=100% of marked travel
+//!   st <id> grip [pct] [load <l>] [speed <s>]
+//!                                  — move toward pct (default 100 = max mark),
+//!                                    stop + hold when |load| >= l (0..=1000)
 //!   st <id> angle <±deg> [speed]   — go to angle relative to center
 //!   st <id> mstop                  — abort multi-turn move
 //!   st <id> mstat                  — print multi-turn status
@@ -347,7 +350,7 @@ fn parse_st(input: &str) -> bool {
     };
     if tcount < 2 {
         println!(
-            "usage: st <id> <pos|p|torque|t|center|wheel|servo|setid|ping|state|track|jog|mark|goto|angle|mstop|mstat> ..."
+            "usage: st <id> <pos|p|torque|t|center|wheel|servo|setid|ping|state|track|jog|mark|goto|grip|angle|mstop|mstat> ..."
         );
         return true;
     }
@@ -486,6 +489,27 @@ fn parse_st(input: &str) -> bool {
             let speed = parse_mt_speed(&toks, 3);
             let pct_x10 = round_f32(pct * 10.0) as u16;
             queue_motion(MotionCmd::GotoPct { id, pct_x10, speed });
+        }
+        "grip" => {
+            let pct = match toks.get(2) {
+                Some(s) if *s != "load" && *s != "speed" => match s.parse::<f32>() {
+                    Ok(p) if (0.0..=100.0).contains(&p) => p,
+                    _ => {
+                        println!("usage: st <id> grip [0..=100] [load <0..=1000>] [speed <s>]");
+                        return true;
+                    }
+                },
+                _ => 100.0,
+            };
+            let max_load = toks
+                .iter()
+                .position(|t| *t == "load")
+                .and_then(|i| toks.get(i + 1))
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let speed = parse_mt_speed(&toks, 2);
+            let pct_x10 = round_f32(pct * 10.0) as u16;
+            queue_motion(MotionCmd::Grip { id, pct_x10, max_load, speed });
         }
         "angle" => {
             let Some(deg) = toks.get(2).and_then(|s| s.parse::<f32>().ok()) else {

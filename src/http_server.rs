@@ -779,7 +779,11 @@ fn mt_status_json(st: &AxisStatus) -> String {
             }
         }
     }
-    let _ = write!(body, r#","moving":{}}}"#, st.moving);
+    let _ = write!(
+        body,
+        r#","load":{},"contact":{},"moving":{}}}"#,
+        st.load, st.contact, st.moving
+    );
     body
 }
 
@@ -935,6 +939,26 @@ async fn st_id_route(id: u8, path: Path<'_>, query: Query<'_>) -> JsonResponse {
                         let speed = mt_speed(query);
                         let pct_x10 = round_f32(pct * 10.0) as u16;
                         mt_queue_response(id, MotionCmd::GotoPct { id, pct_x10, speed }, "goto_pct")
+                    }
+                }
+            }
+            _ => json_error(StatusCode::BAD_REQUEST, "Percent must be 0..=100"),
+        },
+        ("grip", Some(a)) => match a.parse::<f32>() {
+            Ok(pct) if (0.0..=100.0).contains(&pct) => {
+                match multiturn::axis_status(id, false).await {
+                    Ok(st) if st.min.is_none() || st.max.is_none() => {
+                        mt_error_response(id, AxisError::NoMarks)
+                    }
+                    Err(e) => mt_error_response(id, e),
+                    Ok(_) => {
+                        let cmd = MotionCmd::Grip {
+                            id,
+                            pct_x10: round_f32(pct * 10.0) as u16,
+                            max_load: query_u16(query, "load").unwrap_or(0),
+                            speed: mt_speed(query),
+                        };
+                        mt_queue_response(id, cmd, "grip")
                     }
                 }
             }

@@ -403,10 +403,13 @@ Write exactly 6 bytes to the ST Cmd characteristic.
 | `0x11` | `[0x11, id, 0, 0, 0, 0]`                          | Stop / abort a multi-turn move                        |
 | `0x12` | `[0x12, id, dir: i8, speed: u16le, 0]`            | Continuous jog until `0x11` or a travel limit         |
 | `0x13` | `[0x13, id, 0, 0, 0, 0]`                          | Push a multi-turn status frame on ST Telemetry        |
+| `0x14` | `[0x14, id, pct_x10: u16le, max_load: u16le]`     | Gripper: like `0x0F`, stop + hold on load (see below) |
 
 For opcode `0x06`, `from = 0` defaults to `1` and `to = 0` defaults to `20`. The rescan updates ST List before the write handler returns.
 
 For multi-turn opcodes (`0x0B`-`0x13`, excluding reserved `0x0E`), `speed = 0` uses the firmware default. Jog direction `dir >= 0` is clockwise (+), negative is counter-clockwise. A relative jog of zero is a no-op and does not interrupt active motion. Angle zero is always hardware center (raw 2048); center calibration resets angle and turns and clears travel marks. Multi-turn marks and turn counts are RAM-only and reset on reboot.
+
+Opcode `0x14` (grip) treats mark min as open and mark max as closed. It moves toward `pct_x10` at the grip default speed (400) and stops once |load| ≥ `max_load` (0..=1000 = 0..100% of stall torque; `0` = default 300, minimum 50) for 3 consecutive polls, or on stall. It then holds with the servo torque limit capped at `max_load` and sets flag bit5 in frame `0x02`. The next multi-turn move restores the previous torque limit. Open with `0x0F` at `pct_x10 = 0`.
 
 #### ST3215 State Frame
 
@@ -446,12 +449,13 @@ Subscribe to ST Telemetry notifications. Each notification is a 20-byte typed fr
 | ----- | ------------ | ----- | -------------------------------------------------------------------------------- |
 | 0     | `0x02`       | u8    | Frame type                                                                       |
 | 1     | ID           | u8    | Servo ID                                                                         |
-| 2     | Flags        | u8    | bit0 tracked, bit1 has min, bit2 has max, bit3 has zero, bit4 moving, bit7 error |
+| 2     | Flags        | u8    | bit0 tracked, bit1 has min, bit2 has max, bit3 has zero, bit4 moving, bit5 grip contact, bit7 error |
 | 3-6   | Cumulative   | i32le | Multi-turn tick count (4096/rev)                                                 |
 | 7-10  | Angle        | i32le | Deci-degrees from hardware center                                                |
 | 11-12 | Percent      | i16le | Tenths of a percent between marks (0 if unmarked)                                |
 | 13-16 | Total travel | i32le | Deci-degrees from tracking baseline                                              |
-| 17-19 | Reserved     | —     | Zero                                                                             |
+| 17-18 | Load         | i16le | Signed present load, magnitude 0..=1000                                          |
+| 19    | Reserved     | —     | Zero                                                                             |
 
 **Frame `0x03` — servo state / torque readback.** The firmware polls actual torque along with live positions (~150 ms plus bus time). It pushes this frame on first read, torque/error changes, and every ~3 s for resync. Changes from any command source are reflected; sending a torque command alone does not confirm its state.
 

@@ -133,6 +133,7 @@ struct MotorControlService {
     ///   [0x11, id, 0, 0, 0, 0]                          -> MT_STOP
     ///   [0x12, id, dir: i8, speed: u16le, 0]            -> MT_JOG_RUN
     ///   [0x13, id, 0, 0, 0, 0]                          -> MT_STATUS (pushes 0x02 telemetry frame)
+    ///   [0x14, id, pct_x10: u16le, max_load: u16le]     -> MT_GRIP (0 load = default)
     #[characteristic(uuid = "e3910012-4567-4321-abcd-abcdef012345", write, write_without_response, value = [0u8; 6])]
     st_cmd: [u8; 6],
 
@@ -145,9 +146,9 @@ struct MotorControlService {
     /// Telemetry push channel. Typed frames:
     ///   [0x01, count, (id, pos_lo, pos_hi) * count]  live positions (count <= 5)
     ///   [0x02, id, flags, cum: i32le, angle_decideg: i32le, pct_x10: i16le,
-    ///    total_decideg: i32le]                       multi-turn axis status
+    ///    total_decideg: i32le, load: i16le]          multi-turn axis status
     /// flags: bit0 tracked, bit1 has_min, bit2 has_max, bit3 has_zero,
-    ///        bit4 moving, bit7 error.
+    ///        bit4 moving, bit5 grip contact, bit7 error.
     ///   [0x03, state: 9 bytes, padding: 10 bytes]    torque/state readback
     #[characteristic(uuid = "e3910014-4567-4321-abcd-abcdef012345", read, notify, value = [0u8; 20])]
     st_telemetry: [u8; 20],
@@ -289,12 +290,16 @@ fn pack_axis_status(st: &AxisStatus) -> [u8; 20] {
     if st.moving {
         flags |= 1 << 4;
     }
+    if st.contact {
+        flags |= 1 << 5;
+    }
     f[2] = flags;
     f[3..7].copy_from_slice(&st.cumulative.to_le_bytes());
     f[7..11].copy_from_slice(&st.angle_decideg.unwrap_or(0).to_le_bytes());
     let pct = st.pct_x10.unwrap_or(0).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
     f[11..13].copy_from_slice(&pct.to_le_bytes());
     f[13..17].copy_from_slice(&st.total_decideg.to_le_bytes());
+    f[17..19].copy_from_slice(&st.load.to_le_bytes());
     f
 }
 
@@ -618,6 +623,15 @@ async fn handle_st_cmd<P: PacketPool>(
         }
         0x13 => {
             push_axis_status(server, conn, data[1]).await;
+        }
+        0x14 => {
+            // GRIP { id, pct_x10: u16le, max_load: u16le (0 = default) }
+            let _ = request_motion(MotionCmd::Grip {
+                id: data[1],
+                pct_x10: u16::from_le_bytes([data[2], data[3]]).min(1000),
+                max_load: u16::from_le_bytes([data[4], data[5]]),
+                speed: 0,
+            });
         }
         _ => println!("[BLE] st_cmd: unknown op 0x{:02X}", op),
     }

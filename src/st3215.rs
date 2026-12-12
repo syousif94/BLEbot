@@ -33,6 +33,7 @@ const REG_LOCK: u8 = 55;
 const REG_TORQUE_ENABLE: u8 = 40;
 const REG_ACC: u8 = 41; // 41..=47 covers acc, goal_pos, goal_time, goal_speed
 const REG_GOAL_SPEED: u8 = 46; // 46..=47, bit 15 = direction in wheel mode
+const REG_TORQUE_LIMIT: u8 = 48; // 48..=49, RAM, 0..=1000; reloads from EEPROM max torque at power-up
 const REG_PRESENT_POS: u8 = 56; // 56..=63 covers pos, speed, load, voltage, temp
 
 /// Writing this to the torque register calibrates the current position as
@@ -123,11 +124,13 @@ fn to_signed_10(raw: u16) -> i16 {
 pub struct St3215Bus<'d> {
     uart: Uart<'d, Blocking>,
     wheel_offsets: Vec<(u8, u16), MAX_SERVOS>,
+    /// Servos already torqued on by a scan; rescans leave them alone.
+    torque_initialized: Vec<u8, MAX_SERVOS>,
 }
 
 impl<'d> St3215Bus<'d> {
     pub fn new(uart: Uart<'d, Blocking>) -> Self {
-        Self { uart, wheel_offsets: Vec::new() }
+        Self { uart, wheel_offsets: Vec::new(), torque_initialized: Vec::new() }
     }
 
     /// Drain any stale bytes sitting in the RX FIFO.
@@ -298,6 +301,7 @@ impl<'d> St3215Bus<'d> {
     }
 
     /// Scan a range of IDs and collect responders into `out` (cleared first).
+    /// A servo's first discovery since boot enables torque, holding in place.
     pub async fn scan(&mut self, from: u8, to: u8, out: &mut ServoList) {
         out.clear();
         for id in from..=to {
@@ -305,12 +309,34 @@ impl<'d> St3215Bus<'d> {
                 continue;
             }
             if self.ping(id).await.is_ok() {
+                if !self.torque_initialized.contains(&id) {
+                    match self.enable_torque_in_place(id).await {
+                        Ok(()) => {
+                            let _ = self.torque_initialized.push(id);
+                        }
+                        Err(e) => {
+                            esp_println::println!("ST3215[{}] torque-on error: {:?}", id, e);
+                        }
+                    }
+                }
                 let _ = out.push(id);
                 if out.is_full() {
                     return;
                 }
             }
         }
+    }
+
+    /// Enable torque without moving: in servo mode the goal is first set to
+    /// the present position so a stale goal can't cause a jump.
+    async fn enable_torque_in_place(&mut self, id: u8) -> Result<(), St3215Error> {
+        if self.read_mode(id).await? == 0 {
+            let state = self.read_state(id).await?;
+            crate::multiturn::axis_position_sample(id, state.pos).await;
+            let position = (state.pos as i32).rem_euclid(4096) as u16;
+            self.write_pos(id, position, 0, 0).await?;
+        }
+        self.set_torque(id, true).await
     }
 
     /// Atomically write [acc, pos_l, pos_h, time_l, time_h, speed_l, speed_h]
@@ -408,6 +434,40 @@ impl<'d> St3215Bus<'d> {
             id,
             INST_WRITE,
             &params,
+            Some(0),
+            Duration::from_millis(15),
+            &mut scratch,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn read_torque_limit(&mut self, id: u8) -> Result<u16, St3215Error> {
+        let mut out = [0u8; 2];
+        let n = self
+            .transact(
+                id,
+                INST_READ,
+                &[REG_TORQUE_LIMIT, 2],
+                Some(2),
+                Duration::from_millis(15),
+                &mut out,
+            )
+            .await?;
+        if n < 2 {
+            return Err(St3215Error::BadLength);
+        }
+        Ok(u16::from_le_bytes(out))
+    }
+
+    /// Cap output torque (0..=1000 = 0..100% of stall torque) until power-off.
+    pub async fn write_torque_limit(&mut self, id: u8, limit: u16) -> Result<(), St3215Error> {
+        let limit = limit.min(1000);
+        let mut scratch = [0u8; 8];
+        self.transact(
+            id,
+            INST_WRITE,
+            &[REG_TORQUE_LIMIT, limit as u8, (limit >> 8) as u8],
             Some(0),
             Duration::from_millis(15),
             &mut scratch,

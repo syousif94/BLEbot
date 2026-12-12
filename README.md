@@ -159,6 +159,11 @@ st 1 mark min               # record the current position as the minimum endpoin
 st 1 mark max               # record the current position as the maximum endpoint
 st 1 goto 50 speed 500       # move to 50% of the marked travel
 
+# Parallel gripper on a multi-turn axis (mark min = open, max = closed)
+st 1 goto 0                 # open
+st 1 grip                   # close toward 100%, stop + hold at default load 300
+st 1 grip 80 load 450 speed 300
+
 # ST3215 maintenance and modes
 st 1 torque 1
 st 1 center                 # calibrate current physical position as center (2048)
@@ -176,6 +181,8 @@ Use `angle` to set an angle target and `jog` to move by an angle; `setangle` and
 `track` reads the current encoder position and starts a software multi-turn counter relative to hardware center on first use (`raw - 2048` ticks). Repeating it refreshes the counter without resetting accumulated travel or existing marks. It does not change center or command movement. Nonzero `jog`, `mark`, `goto`, `angle`, and `mstat` automatically start tracking if needed, so an explicit `track` command is optional. Accumulated turns are RAM-only and cannot be recovered after a firmware restart.
 
 Move to each desired travel endpoint before recording `mark min` and `mark max`. `goto` accepts `0..=100` percent and requires two distinct endpoint marks. Multi-turn moves respect marked travel limits; continuous `jog cw` or `jog ccw` runs until stopped or a limit is reached. With the motor idle, `center` stores the current physical position as raw 2048 in servo EEPROM and resets angle and turns to zero. It also clears travel limits, which must be re-marked afterward.
+
+`grip [pct] [load <l>] [speed <s>]` moves like `goto` (default 100%, speed 400) but stops when the servo's |load| stays at or above `l` (0..=1000 = 0..100% of stall torque, default 300, min 50) for 60 ms, ignoring the first 200 ms of acceleration. A stall during a grip also counts as contact. On contact it holds position with the servo torque limit (RAM register 48) capped at `l`, and `mstat` reports `(contact)`. The next multi-turn move restores the previous torque limit; non-multi-turn commands (`pos`, `torque`, `wheel`) leave it capped until then or power-off. `mstat` prints the live load, so jog the open jaws first to see the free-running load and pick a threshold above it.
 
 ## BLE GATT API
 
